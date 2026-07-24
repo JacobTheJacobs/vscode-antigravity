@@ -27,8 +27,9 @@ export const SLASH_COMMANDS: SlashCommand[] = [
     // they genuinely take effect here. /mode and /attach are deliberately
     // absent — the composer has a chip and a + button for those, and a second
     // route to the same menu is clutter, not discoverability.
-    { name: '/effort', description: 'Reasoning effort — slider', target: 'native' },
-    { name: '/sandbox', description: 'Sandboxed terminal access — switch', target: 'native' },
+    // /effort and /sandbox are intentionally NOT here: both live on the
+    // Execution menu (the effort chip), with Tool access alongside them. A
+    // second route in the command list was a duplicate, so it is gone.
     { name: '/add-dir', description: 'Show workspace folders in scope', target: 'native' },
     { name: '/agents', description: 'List custom agents (agy agents)', target: 'native' },
     { name: '/artifact', description: 'View and review artifacts', target: 'session' },

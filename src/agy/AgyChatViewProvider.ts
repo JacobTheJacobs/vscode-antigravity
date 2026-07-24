@@ -163,6 +163,63 @@ export class AgyChatViewProvider implements vscode.WebviewViewProvider {
         this.run(text);
     }
 
+    /**
+     * Fix a stored model id that agy rejects, in place.
+     *
+     * The value usually lost its vendor prefix in an older build, so the fix is
+     * to find the real id whose prefix-stripped form matches and switch to it —
+     * "opus-4-6-thinking" becomes "claude-opus-4-6-thinking", which works. Runs
+     * `agy models` for the authoritative list. Falls back to the default only
+     * when no id matches at all.
+     */
+    private repairModel(bad: string): void {
+        const cli = this.resolveAgy();
+        const giveUp = (msg: string) => {
+            this.context.globalState.update('antigravity.model', '');
+            this.post({ type: 'models', models: [], current: '' });
+            this.post({ type: 'error', text: msg });
+        };
+        if (!cli) {
+            giveUp('The selected model is not available; reset to the default. Send again to use it.');
+            return;
+        }
+        let child: ChildProcess;
+        try {
+            child = spawn(cli, ['models'], { shell: false, stdio: ['ignore', 'pipe', 'pipe'], env: process.env });
+        } catch {
+            giveUp('The selected model is not available; reset to the default. Send again to use it.');
+            return;
+        }
+        let out = '';
+        child.stdout?.on('data', (b) => { out += b.toString('utf8'); });
+        child.on('error', () => giveUp('The selected model is not available; reset to the default.'));
+        child.on('close', () => {
+            const ids = out.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !/\s/.test(l));
+            const strip = (m: string) => m.replace(/^(gemini|claude|gpt|gpt-oss)-/, '');
+            // Exact first, then prefix-stripped, then a suffix match as a last try.
+            const match = ids.find((m) => m === bad)
+                || ids.find((m) => strip(m) === bad)
+                || ids.find((m) => strip(m) === strip(bad))
+                || ids.find((m) => m.endsWith('-' + bad) || m.endsWith(bad));
+            if (match) {
+                this.context.globalState.update('antigravity.model', match);
+                this.post({ type: 'models', models: ids, current: match });
+                this.post({
+                    type: 'error',
+                    text: 'Updated the saved model id to "' + match + '". Send again — it will work now.',
+                });
+            } else {
+                this.context.globalState.update('antigravity.model', '');
+                this.post({ type: 'models', models: ids, current: '' });
+                this.post({
+                    type: 'error',
+                    text: 'That model is not one agy offers; reset to the default. Send again, or ' +
+                        'pick another from the model chip.',
+                });
+            }
+        });
+    }
+
     /** `agy models` — the real list, not a hardcoded one. */
     private listModels(open = false): void {
         const cli = this.resolveAgy();
@@ -1181,17 +1238,13 @@ export class AgyChatViewProvider implements vscode.WebviewViewProvider {
                 // older build, e.g. "opus-4-6-thinking" without its claude-
                 // prefix). Clearing it falls back to agy's default next turn.
                 if (/model .* is not recognized|invalid model/i.test(err) && this.model) {
-                    this.context.globalState.update('antigravity.model', '');
-                    // Re-fetch the REAL model list rather than posting an empty
-                    // one — an empty list left the picker with nothing to pick,
-                    // which is exactly what the message told the user to do.
-                    this.listModels(false);
-                    this.post({
-                        type: 'error',
-                        text: 'The model that was selected is one agy no longer offers, so ' +
-                            'it has been reset to the default. Just send again to use the ' +
-                            'default, or pick a specific model from the chip.',
-                    });
+                    // Repair, don't just discard. The bad value is almost always
+                    // a real model with its vendor prefix dropped by an old build
+                    // ("opus-4-6-thinking" for "claude-opus-4-6-thinking"). Match
+                    // it against the live list and migrate to the full id, so the
+                    // user keeps the model they chose instead of dropping to
+                    // Default. Only if nothing matches do we reset.
+                    this.repairModel(this.model);
                 } else {
                     // Keep only the first line; agy appends the full model list.
                     this.post({ type: 'error', text: err.split(/\r?\n/)[0] });
