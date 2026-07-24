@@ -1182,11 +1182,15 @@ export class AgyChatViewProvider implements vscode.WebviewViewProvider {
                 // prefix). Clearing it falls back to agy's default next turn.
                 if (/model .* is not recognized|invalid model/i.test(err) && this.model) {
                     this.context.globalState.update('antigravity.model', '');
-                    this.post({ type: 'models', models: [], current: '' });
+                    // Re-fetch the REAL model list rather than posting an empty
+                    // one — an empty list left the picker with nothing to pick,
+                    // which is exactly what the message told the user to do.
+                    this.listModels(false);
                     this.post({
                         type: 'error',
-                        text: 'That model is not one agy offers any more, so it has been ' +
-                            'reset to the default. Pick one from the model menu and try again.',
+                        text: 'The model that was selected is one agy no longer offers, so ' +
+                            'it has been reset to the default. Just send again to use the ' +
+                            'default, or pick a specific model from the chip.',
                     });
                 } else {
                     // Keep only the first line; agy appends the full model list.
