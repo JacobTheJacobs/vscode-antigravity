@@ -1203,7 +1203,18 @@
     if (/^gemini-/.test(base)) vendor = "Gemini";
     else if (/^claude-/.test(base)) vendor = "Claude";
     else if (/^gpt-/.test(base)) vendor = "GPT";
-    const rest = base.replace(/^(gemini|claude|gpt)-/, "").replace(/-/g, " ");
+    // Slug to a name: join a dash-written version (4-6 -> 4.6), title-case
+    // words (flash -> Flash), uppercase acronyms and size letters (oss -> OSS,
+    // 120b -> 120B).
+    const ACR = { oss: "OSS" };
+    const rest = base
+      .replace(/^(gemini|claude|gpt)-/, "")
+      .replace(/(\d)-(\d)/g, "$1.$2")
+      .split("-")
+      .map((w) => ACR[w] || (/\d/.test(w)
+        ? w.toUpperCase()
+        : w.charAt(0).toUpperCase() + w.slice(1)))
+      .join(" ");
     const tierText =
       tier === "thinking" ? "extended thinking"
       : tier ? tier + " reasoning effort" : "";
