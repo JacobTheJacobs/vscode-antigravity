@@ -957,6 +957,16 @@ body {
   cursor: pointer;
 }
 
+.empty-star {
+  display: block;
+  margin-top: 10px;
+  font-size: 10.5px;
+  color: var(--muted);
+  opacity: 0.55;
+  text-decoration: none;
+}
+.empty-star:hover { opacity: 0.9; color: var(--ag-accent); }
+
 .empty-repo {
   color: inherit;
   text-decoration: none;

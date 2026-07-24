@@ -88,6 +88,9 @@
             : "") +
           "</div>"
         : "") +
+      (connState === "ok"
+        ? '<a href="#" class="empty-star" data-act="star">★ Star on GitHub if it helps</a>'
+        : "") +
       "</div>";
   }
 
@@ -135,6 +138,11 @@
       return;
     }
     if (e.target.closest('[data-act="repo"]')) {
+      e.preventDefault();
+      vscode.postMessage({ type: "openRepo" });
+      return;
+    }
+    if (e.target.closest('[data-act="star"]')) {
       e.preventDefault();
       vscode.postMessage({ type: "openRepo" });
       return;
