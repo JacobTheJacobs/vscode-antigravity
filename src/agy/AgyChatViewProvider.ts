@@ -1343,6 +1343,17 @@ export class AgyChatViewProvider implements vscode.WebviewViewProvider {
         //   {"event":"result",     "result":{status,response,usage,num_turns}}
         // Invalid flags are rejected outright ("flags provided but not
         // defined"), so this one being accepted is how we know it exists.
+        // agy's print mode gives up after 5 minutes by default and reports
+        // "timeout waiting for response". An agentic turn — browser tests, a
+        // build, a dev server — routinely runs longer, so raise the ceiling.
+        // Configurable, and 0/blank leaves agy on its own default.
+        const printTimeout = vscode.workspace
+            .getConfiguration('antigravity')
+            .get<string>('printTimeout', '30m')
+            .trim();
+        if (printTimeout && printTimeout !== '0') {
+            args.push('--print-timeout', printTimeout);
+        }
         args.push('--output-format', 'stream-json');
         args.push('-p', text);
 
@@ -1446,9 +1457,14 @@ export class AgyChatViewProvider implements vscode.WebviewViewProvider {
                     needsPermission: true,
                 });
             } else if (code && code !== 0) {
+                const timedOut = /timeout waiting for response/i.test(lastErr);
                 this.post({
                     type: 'error',
-                    text: lastErr || `agy exited with code ${code}.`,
+                    text: timedOut
+                        ? 'The turn ran past its time limit before agy answered. A command it ' +
+                          'started may not have exited (a dev server, a watch). Raise ' +
+                          'antigravity.printTimeout, or make the command exit on its own.'
+                        : (lastErr || `agy exited with code ${code}.`),
                 });
             } else if (!produced) {
                 this.post({

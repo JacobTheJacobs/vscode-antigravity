@@ -344,8 +344,13 @@
     // message and send it the moment the turn lands. It continues the same
     // conversation, so the agent still has the context.
     if (busy) {
-      queued.push(text);
-      paintQueue();
+      // Do not queue the same line twice in a row. A hung turn invites
+      // mashing Enter, and six identical copies were turning into a run-on
+      // blob when the turn finally failed.
+      if (queued[queued.length - 1] !== text) {
+        queued.push(text);
+        paintQueue();
+      }
       input.value = "";
       autosize();
       return;

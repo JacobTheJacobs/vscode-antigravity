@@ -68,6 +68,7 @@ PTY. A follow-up waits for the turn instead of interrupting it.
 | Setting | Default | Purpose |
 |---|---|---|
 | `antigravity.command` | `agy` | Full path to the CLI, if it isn't auto-detected from `~/AppData/Local/agy/bin` or `PATH`. |
+| `antigravity.printTimeout` | `30m` | How long one turn may run before agy gives up. agy's own default is 5m, which agentic turns (browser tests, builds) often exceed. A Go duration; `0` uses agy's default. |
 
 **Tool access** is on by default, so agy can read files and run commands in
 your workspace without asking each time. `agy` starts print mode in

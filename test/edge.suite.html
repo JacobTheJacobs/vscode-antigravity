@@ -533,6 +533,25 @@
   }, '["gemini-3.6-flash"]');
 
   /* ============ 12. NO SCRIPT ERRORS ============ */
+
+  check('mashing Enter queues a line only once', () => {
+    reset(); type('go');
+    ['same','same','same'].forEach(type);
+    return Q().querySelectorAll('.queueitem').length + ': ' +
+      Array.prototype.slice.call(Q().querySelectorAll('.qtext')).map(n=>n.textContent).join(',');
+  }, '1: same');
+  check('a different line still queues after a duplicate', () => {
+    type('different');
+    return Array.prototype.slice.call(Q().querySelectorAll('.qtext')).map(n=>n.textContent).join(',');
+  }, 'same,different');
+  check('six identical queued lines hand back as ONE, not a blob', () => {
+    reset(); type('go');
+    for (let i=0;i<6;i++) type('same line');
+    input.value='';
+    __reply({type:'error', text:'agy exited with code 1.'});
+    return JSON.stringify(input.value);
+  }, '"same line"');
+
   sec('overall');
   check('no uncaught errors during the whole run', () =>
     (window.__errors||[]).length + (window.__errors ? ': ' + window.__errors[0] : ''), 0);

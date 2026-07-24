@@ -2,7 +2,7 @@
   "name": "antigravity-chat",
   "displayName": "Antigravity CLI Copilot",
   "description": "Gemini chat in a VS Code side panel, powered by Google's Antigravity CLI (agy). Streaming replies, tool calls, inline images. Unofficial.",
-  "version": "3.9.4",
+  "version": "4.0.0",
   "publisher": "JacobTheJacobs",
   "license": "MIT",
   "icon": "images/icon.png",
@@ -68,6 +68,11 @@
           "type": "string",
           "default": "agy",
           "description": "Command or full path for the Antigravity CLI. Leave as 'agy' to auto-detect from ~/AppData/Local/agy/bin or PATH."
+        },
+        "antigravity.printTimeout": {
+          "type": "string",
+          "default": "30m",
+          "description": "How long a single turn may run before agy gives up (its --print-timeout). Use a Go duration like '30m' or '90m'. agy's own default is 5m, which agentic turns (browser tests, builds) often exceed. Set '0' to leave agy on its default."
         }
       }
     },
