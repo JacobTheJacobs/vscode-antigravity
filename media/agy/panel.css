@@ -36,6 +36,7 @@
   --ag-text-xs: 12px;             /* 0.75rem */
   --ag-dur: 150ms;
   --ag-ease: cubic-bezier(0.4, 0, 0.2, 1);
+  --ag-out: cubic-bezier(0.16, 1, 0.3, 1);          /* arrives fast, settles softly */
 
   --muted: var(--vscode-descriptionForeground, #a8a8a8);
   --surface: color-mix(in srgb, var(--vscode-editorWidget-background, var(--vscode-sideBar-background)) 70%, var(--vscode-sideBar-background));
@@ -60,6 +61,7 @@ html, body {
 }
 
 body {
+  position: relative;
   display: flex;
   flex-direction: column;
   font-family: var(--vscode-font-family);
@@ -67,6 +69,106 @@ body {
   line-height: 1.5;
   color: var(--vscode-foreground);
   background: transparent;
+}
+
+.log-region {
+  position: relative;
+  min-height: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+}
+
+.log {
+  height: 100%;
+  flex: 1;
+  overflow-y: auto;
+}
+
+.jump-latest {
+  position: absolute;
+  z-index: 20;
+  left: 50%;
+  bottom: 16px;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 12px;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--vscode-foreground);
+  background: var(--vscode-editorWidget-background);
+  border: 1px solid var(--vscode-focusBorder);
+  border-radius: 999px;
+  box-shadow: 0 3px 10px color-mix(in srgb, #000 35%, transparent);
+  cursor: pointer;
+  transition: opacity 120ms ease;
+}
+
+.jump-latest[hidden] {
+  display: none;
+}
+
+.jump-latest:hover {
+  background: var(--vscode-list-hoverBackground);
+}
+
+.jump-latest .ico {
+  width: 14px;
+  height: 14px;
+}
+
+#input {
+  min-height: 38px;
+  max-height: 150px;
+  overflow-y: auto;
+}
+
+.turn.user .bubble.user-prompt {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.turn.user .bubble.user-prompt.collapsed {
+  color: color-mix(in srgb, var(--vscode-foreground) 88%, var(--muted));
+}
+
+.prompt-footer {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin-top: 6px;
+  font-size: 10.5px;
+}
+
+.prompt-stats {
+  color: var(--muted);
+}
+
+.prompt-toggle,
+.prompt-copy {
+  padding: 1px 0;
+  font: inherit;
+  font-size: 10.5px;
+  color: var(--vscode-textLink-foreground);
+  background: transparent;
+  border: none;
+  cursor: pointer;
+}
+
+.prompt-toggle:hover,
+.prompt-copy:hover {
+  color: var(--vscode-textLink-activeForeground);
+  text-decoration: underline;
+}
+
+.prompt-toggle:focus-visible,
+.prompt-copy:focus-visible {
+  outline: 1px solid var(--vscode-focusBorder);
+  outline-offset: 2px;
 }
 
 /* ---------- status bar: connection state + reconnect ---------- */
@@ -174,25 +276,67 @@ body {
    rather than as a clock and a plus. */
 .chipbtn.icon .ico { width: 16px; height: 16px; margin-right: 0; }
 
-/* Messages waiting for the current turn to finish. Stacked above the input so
-   they read as "next", not as part of the transcript. */
+/* Enhanced queue UI for messages waiting for the active turn to complete */
 .queue {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  margin: 0 0 6px;
+  gap: 5px;
+  margin: 0 0 8px;
+  padding: 6px;
+  background: color-mix(in srgb, var(--surface) 50%, transparent);
+  border: 1px dashed color-mix(in srgb, var(--ag-accent) 40%, var(--border));
+  border-radius: var(--ag-radius-md);
+  animation: fadeIn 150ms ease-out;
 }
+.queue[hidden] { display: none !important; }
+
+.qhdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 2px 4px;
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  color: var(--ag-accent-2);
+}
+
+.qclear {
+  font-size: 10.5px;
+  color: var(--muted);
+  background: none;
+  border: none;
+  cursor: pointer;
+  padding: 0 4px;
+  border-radius: 4px;
+}
+.qclear:hover { color: var(--vscode-errorForeground, #f14c4c); }
 
 .queueitem {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 4px 8px;
+  gap: 8px;
+  padding: 5px 9px;
   font-size: 11.5px;
-  color: var(--muted);
+  color: var(--vscode-foreground);
   background: var(--ctl-fill);
-  border-left: 2px solid var(--ag-accent);
+  border-left: 3px solid var(--ag-accent);
   border-radius: 4px;
+  transition: background var(--ag-dur) var(--ag-ease);
+}
+.queueitem:hover {
+  background: color-mix(in srgb, var(--ctl-fill) 150%, var(--surface));
+}
+
+.queueitem .qnum {
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--ag-accent-2);
+  background: color-mix(in srgb, var(--ag-accent) 20%, transparent);
+  padding: 1px 5px;
+  border-radius: 10px;
+  flex: none;
 }
 
 .queueitem .qtext {
@@ -201,19 +345,35 @@ body {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  font-family: inherit;
+}
+
+.queueitem .qactions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
 }
 
 .queueitem .qx {
-  flex: none;
-  padding: 0 2px;
-  font-size: 13px;
+  padding: 2px 5px;
+  font-size: 11px;
   line-height: 1;
   color: var(--muted);
-  background: none;
-  border: none;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 3px;
   cursor: pointer;
+  transition: all 120ms ease;
 }
-.queueitem .qx:hover { color: var(--vscode-foreground); }
+.queueitem .qx:hover {
+  color: var(--vscode-foreground);
+  background: var(--surface);
+  border-color: var(--hairline);
+}
+.queueitem .qx.del:hover {
+  color: var(--vscode-errorForeground, #f14c4c);
+}
 
 /* Accept / Edit / Reject under a plan. */
 .plan-actions { display: flex; gap: 6px; margin: 8px 0 2px var(--ag-turn-indent); }
@@ -268,20 +428,25 @@ body {
    menu — next to the control you clicked, not at the far end of the panel. */
 .picker {
   flex: none;
-  max-height: 45vh;
+  max-height: 52vh;
   overflow-y: auto;
-  margin: 0 var(--pad) 6px;
-  padding: 3px 0;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: var(--surface);
-  box-shadow: 0 6px 18px color-mix(in srgb, #000 35%, transparent);
+  margin: 0 var(--pad) 8px;
+  padding: 4px 0;
+  border: 1px solid color-mix(in srgb, var(--vscode-focusBorder, var(--border)) 35%, var(--border));
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--surface) 96%, var(--ag-accent) 4%);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(12px);
 }
 
 .picker[hidden] { display: none; }
+.picker:not([hidden]) { animation: picker-in 160ms var(--ag-out); }
+.picker-top:not([hidden]) { --from: -6px; }
 
-/* Dropped from the top bar (History), so it hangs under the button rather
-   than floating up from the composer. */
+@keyframes picker-in {
+  from { opacity: 0; transform: translateY(var(--from, 6px)); }
+}
+
 .picker-top {
   margin-top: 4px;
   max-height: 55vh;
@@ -311,66 +476,212 @@ body {
 
 .empty-connect:hover { background: color-mix(in srgb, var(--ag-accent) 12%, transparent); }
 
+.empty-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.empty-connect.ghost {
+  color: var(--muted);
+  border-color: var(--hairline);
+}
+.empty-connect.ghost:hover {
+  color: var(--vscode-foreground);
+  border-color: var(--border);
+}
+
+.empty-link {
+  background: none;
+  border: none;
+  color: var(--muted);
+  font-size: 11px;
+  cursor: pointer;
+  text-decoration: underline;
+  padding: 2px 6px;
+}
+.empty-link:hover {
+  color: var(--vscode-foreground);
+}
+
 .pick {
   display: flex;
-  align-items: baseline;
-  gap: 8px;
-  padding: 7px 12px;
+  align-items: center;
+  gap: 9px;
+  padding: 7px 10px;
+  margin: 2px 5px;
+  width: calc(100% - 10px);
+  box-sizing: border-box;
   cursor: pointer;
-  border: none;
-  border-left: 2px solid transparent;
+  border: 1px solid transparent;
+  border-radius: 8px;
   background: transparent;
-  width: 100%;
   text-align: left;
   font: inherit;
   color: var(--vscode-foreground);
-  transition: background var(--ag-dur) var(--ag-ease);
+  transition: background 140ms var(--ag-ease), border-color 140ms var(--ag-ease);
 }
 
-/* The old hover was a barely-visible tint. A row you are about to click
-   should be unmistakable, and keyboard focus gets the same treatment. */
-.pick:hover,
+.pick:hover { background: color-mix(in srgb, var(--vscode-foreground) 8%, transparent); }
 .pick:focus-visible {
-  background: color-mix(in srgb, var(--vscode-foreground) 9%, transparent);
-  border-left-color: color-mix(in srgb, var(--ag-accent) 60%, transparent);
+  background: color-mix(in srgb, var(--vscode-foreground) 8%, transparent);
+  border-color: var(--vscode-focusBorder, var(--ag-accent));
   outline: none;
 }
 
-.pick.on { border-left-color: var(--ag-accent); }
-.pick.on { color: var(--ag-accent); }
-
-.pickico {
-  width: 15px;
-  height: 15px;
+.pick.on { background: color-mix(in srgb, var(--ag-accent) 16%, transparent); }
+.pick.on::after {
+  content: "";
   flex: none;
-  align-self: center;
-  color: var(--muted);
-  transition: color var(--ag-dur) var(--ag-ease);
+  width: 9px;
+  height: 5px;
+  margin: -3px 2px 0 1px;
+  border: solid var(--ag-accent-2);
+  border-width: 0 0 1.5px 1.5px;
+  transform: rotate(-45deg);
 }
 
-.pick:hover .pickico { color: var(--vscode-foreground); }
-.pick.on .pickico { color: var(--ag-accent); }
+.pick.disabled {
+  opacity: 0.58;
+  cursor: not-allowed;
+}
 
-.pick .name { flex: none; font-size: 12px; }
+.model-main {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+}
+
+.model-reason {
+  font-size: 10px;
+  color: var(--vscode-errorForeground, #f14c4c);
+  margin-top: 1px;
+}
+
+.model-quota {
+  font-size: 11px;
+  font-weight: 500;
+  margin-left: auto;
+  white-space: nowrap;
+  color: var(--muted);
+}
+
+.model-quota--low {
+  color: var(--vscode-editorWarning-foreground, #cca700);
+}
+
+.model-quota--exhausted,
+.model-quota--cooldown {
+  color: var(--vscode-errorForeground, #f14c4c);
+}
+
+.modelchip--exhausted {
+  border-color: color-mix(in srgb, var(--vscode-errorForeground, #f14c4c) 60%, transparent) !important;
+  color: var(--vscode-errorForeground, #f14c4c) !important;
+}
+
+.quota-banner {
+  margin: 8px 12px 0 12px;
+  padding: 10px 14px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--vscode-errorForeground, #f14c4c) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--vscode-errorForeground, #f14c4c) 40%, transparent);
+  font-size: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.quota-banner-title {
+  color: var(--vscode-errorForeground, #f14c4c);
+  font-size: 12px;
+}
+
+.quota-banner-sub {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.quota-banner-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.btn-switch-alt,
+.btn-choose-alt {
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-family: inherit;
+  cursor: pointer;
+  border: 1px solid color-mix(in srgb, var(--ag-accent) 50%, transparent);
+  background: transparent;
+  color: var(--ag-accent);
+}
+
+.btn-switch-alt {
+  background: color-mix(in srgb, var(--ag-accent) 15%, transparent);
+  font-weight: 600;
+}
+
+.btn-choose-alt {
+  border-color: var(--hairline);
+  color: var(--muted);
+}
+.btn-choose-alt:hover {
+  border-color: var(--border);
+  color: var(--vscode-foreground);
+}
+
+.pickico {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  align-self: center;
+  color: var(--ag-accent-2);
+  opacity: 0.85;
+  transition: color 140ms var(--ag-ease), opacity 140ms var(--ag-ease);
+}
+
+.pick:hover .pickico { color: var(--vscode-foreground); opacity: 1; }
+.pick.on .pickico { color: var(--ag-accent); opacity: 1; }
+
+.pick .name {
+  flex: none;
+  font-family: var(--vscode-editor-font-family, var(--ag-mono));
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--vscode-foreground);
+  letter-spacing: 0.01em;
+}
 
 .pick .meta {
-  flex: 1;
+  flex: 1 1 auto;
+  min-width: 0;
   color: var(--muted);
-  font-size: 10.5px;
+  font-size: 11px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-/* TUI-only slash commands: shown for discovery, marked so nobody expects them
-   to execute in a print-mode panel. */
+/* TUI-only slash commands: pinned to right without getting clipped! */
 .pick .tui {
   flex: none;
+  margin-left: auto;
   font-size: 9.5px;
+  font-weight: 500;
+  line-height: 1.3;
   color: var(--muted);
-  border: 1px solid var(--hairline);
-  border-radius: 3px;
-  padding: 0 3px;
+  background: color-mix(in srgb, var(--vscode-foreground) 8%, transparent);
+  border: 1px solid color-mix(in srgb, var(--vscode-foreground) 14%, transparent);
+  border-radius: 4px;
+  padding: 1px 5px;
+  white-space: nowrap;
 }
 
 .picker-hint {
@@ -378,6 +689,7 @@ body {
   letter-spacing: 0;
   font-size: 10px;
   opacity: 0.85;
+  color: var(--ag-accent-2);
 }
 
 .picker-head {
@@ -385,12 +697,14 @@ body {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 6px 12px;
-  font-size: 10px;
-  letter-spacing: 0.05em;
+  padding: 6px 12px 6px 14px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
   text-transform: uppercase;
-  color: var(--muted);
-  border-bottom: 1px solid var(--hairline);
+  color: var(--ag-accent-2);
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+  margin-bottom: 3px;
 }
 
 /* ---------- slider + switch (choices that are not lists) ---------- */
@@ -407,10 +721,6 @@ body {
   margin-left: auto;
   padding-left: 10px;
 }
-
-.rowcontrol .switch { width: 30px; height: 17px; }
-.rowcontrol .switch .knob { width: 12px; height: 12px; top: 1.5px; left: 2px; }
-.rowcontrol .switch.on .knob { transform: translateX(12px); }
 
 /* History rows: the prompt can be long, the timestamp never is. Pin the time
    right and let the name take the space that is left. */
@@ -429,67 +739,73 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
-/* The row is not going anywhere when you click its control, so it must not
-   flash the row-hover affordance either. */
-.pick:has(.rowcontrol):hover { border-left-color: transparent; }
+/* Only the slider itself is live on its row, so the row must not look clickable. */
+.pick:has(.slider) { cursor: default; }
+.pick:has(.slider):hover { background: transparent; }
 
 .slider {
   position: relative;
   display: inline-block;
-  width: 82px;
-  height: 16px;
+  width: 104px;
+  height: 20px;
+  margin: 0 7px;               /* room for the knob at either end */
   cursor: pointer;
   touch-action: none;          /* the knob owns horizontal drags */
 }
 
-.slider-track {
+.slider-track,
+.slider-fill {
   position: absolute;
-  left: 1px;
-  right: 1px;
+  left: 0;
   top: 50%;
-  height: 2px;
-  margin-top: -1px;
+  height: 4px;
+  margin-top: -2px;
   border-radius: 2px;
-  background: var(--ctl-line);
+}
+.slider-track { right: 0; background: color-mix(in srgb, var(--vscode-foreground) 22%, transparent); }
+.slider-fill {
+  width: var(--pos, 0%);
+  background: var(--ag-accent);
+  transition: width 220ms var(--ag-out);
 }
 
 /* Stops are marks, not targets. The knob is the thing you aim at. */
 .slider-dot {
   position: absolute;
   top: 50%;
-  width: 4px;
-  height: 4px;
-  margin: -2px 0 0 -2px;
+  width: 2px;
+  height: 2px;
+  margin: -1px 0 0 -1px;
   border-radius: 50%;
-  background: var(--ctl-edge);
+  background: color-mix(in srgb, var(--vscode-foreground) 70%, transparent);
 }
 
 .slider-knob {
   position: absolute;
   left: var(--pos, 0%);
   top: 50%;
-  width: 12px;
-  height: 12px;
-  margin: -6px 0 0 -6px;
+  width: 14px;
+  height: 14px;
+  margin: -7px 0 0 -7px;
   border-radius: 50%;
-  background: color-mix(in srgb, var(--vscode-foreground) 88%, transparent);
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
-  transition: left var(--ag-dur) var(--ag-ease),
-              box-shadow var(--ag-dur) var(--ag-ease);
+  background: #fff;
+  box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.2), 0 1px 3px rgba(0, 0, 0, 0.4);
+  transition: left 220ms var(--ag-out),
+              transform 160ms var(--ag-out),
+              box-shadow 160ms var(--ag-ease);
 }
 
-.slider:hover .slider-knob,
-.slider:focus-visible .slider-knob {
-  background: var(--vscode-foreground);
-}
+.slider:hover .slider-knob { transform: scale(1.08); }
+.slider.pressed .slider-knob { transform: scale(1.18); }
 
 .slider:focus-visible { outline: none; }
 .slider:focus-visible .slider-knob {
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ag-accent) 45%, transparent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ag-accent) 50%, transparent);
 }
 
 /* No easing mid-drag: the knob has to sit under the pointer, not chase it. */
-.slider.dragging .slider-knob { transition: none; }
+.slider.dragging .slider-knob { transition: transform 160ms var(--ag-out); }
+.slider.dragging .slider-fill { transition: none; }
 
 .slider-label {
   margin-top: 9px;
@@ -508,38 +824,38 @@ body {
 
 .switch {
   flex: none;
+  position: relative;
   width: 32px;
   height: 18px;
   padding: 0;
-  border: 1px solid var(--ctl-edge);
   border-radius: 999px;
-  background: var(--ctl-fill);
+  background: color-mix(in srgb, var(--vscode-foreground) 28%, transparent);
   cursor: pointer;
-  position: relative;
-  transition: background var(--ag-dur) var(--ag-ease),
-              border-color var(--ag-dur) var(--ag-ease);
+  transition: background 200ms var(--ag-ease);
 }
 
 .switch .knob {
   position: absolute;
   top: 2px;
   left: 2px;
-  width: 12px;
-  height: 12px;
-  border-radius: 50%;
-  /* The knob is the part that says on or off at a glance, so it stays bright
-     in both states rather than fading into the track. */
-  background: color-mix(in srgb, var(--vscode-foreground) 75%, transparent);
-  transition: transform var(--ag-dur) var(--ag-ease),
-              background var(--ag-dur) var(--ag-ease);
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  background: #fff;
+  box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.12), 0 1px 2px rgba(0, 0, 0, 0.35);
+  transition: left 240ms var(--ag-out), width 160ms var(--ag-out);
 }
 
-.switch.on {
-  background: color-mix(in srgb, var(--ag-accent) 30%, transparent);
-  border-color: var(--ag-accent);
-}
+.switch.on { background: var(--ag-accent); }
+.switch.on .knob { left: 16px; }
 
-.switch.on .knob { transform: translateX(14px); background: var(--ag-accent); }
+/* Pressing stretches the knob toward where it is about to go. */
+.pick:active .switch .knob { width: 17px; }
+.pick:active .switch.on .knob { left: 13px; }
+
+/* High contrast themes drop tints, so outline the controls there. */
+body.vscode-high-contrast .switch,
+body.vscode-high-contrast-light .switch { outline: 1px solid var(--vscode-contrastBorder, currentColor); }
 
 /* ---------- message log ---------- */
 
@@ -703,6 +1019,89 @@ body {
 
 .usage[hidden] { display: none; }
 
+/* ---------- quota gauge and usage menu ---------- */
+
+.quotabtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  height: 22px;
+  padding: 0 7px 0 5px;
+  font: inherit;
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  color: var(--muted);
+  background: transparent;
+  border: none;
+  border-radius: 999px;
+  cursor: pointer;
+  --level: var(--ag-accent);
+}
+.quotabtn[hidden] { display: none; }
+.quotabtn:hover { color: var(--vscode-foreground); background: var(--surface-soft); }
+.quotabtn[data-level="low"], .ubar[data-level="low"] { --level: var(--vscode-editorWarning-foreground, #cca700); }
+.quotabtn[data-level="out"], .ubar[data-level="out"] { --level: var(--vscode-errorForeground, #f14c4c); }
+.quotabtn[data-level="out"] { color: var(--level); }
+
+/* The usage menu has the token counts; beside the gauge they were cut off. */
+.quotabtn:not([hidden]) ~ .usage { display: none; }
+@media (max-width: 400px) {
+  .quotabtn .wait { display: none; }
+  #modelBtn { flex: 0 1 auto; min-width: 0; }
+  .sendbtn { flex: none; }
+}
+@media (max-width: 330px) { .quotabtn:not([data-level="out"]) #quotaText { display: none; } }
+
+.quotabtn .ring { width: 14px; height: 14px; flex: none; }
+.quotabtn .ring circle {
+  fill: none;
+  stroke: color-mix(in srgb, currentColor 28%, transparent);
+  stroke-width: 2.4;
+}
+.quotabtn .ring .left { stroke: var(--level); transition: stroke-dasharray 400ms var(--ag-out); }
+.quotabtn[data-level="out"] .ring .left { stroke: none; }
+
+.picker[data-kind="usage"] .picker-custom { padding-top: 0; }
+.picker[data-kind="usage"] .picker-sec { padding-left: 0; padding-right: 0; }
+.ubar { --level: var(--ag-accent); margin: 2px 0 10px; font-size: 12px; }
+.ubar-top { display: flex; justify-content: space-between; gap: 10px; }
+.ubar-top b { font-weight: 600; font-variant-numeric: tabular-nums; }
+.ubar[data-level="low"] .ubar-top b, .ubar[data-level="out"] .ubar-top b { color: var(--level); }
+.ubar-track {
+  height: 4px;
+  margin-top: 5px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--vscode-foreground) 14%, transparent);
+}
+.ubar-track i {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--level);
+  transition: width 400ms var(--ag-out);
+}
+.ubar-sub { margin-top: 4px; font-size: 11px; color: var(--muted); }
+.usage-tip {
+  margin-top: 10px;
+  padding-top: 9px;
+  border-top: 1px solid var(--border);
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+.usage-actions { display: flex; gap: 8px; margin-top: 9px; }
+.picker[data-kind="usage"] .btn-alt {
+  width: auto;
+  margin: 0;
+  padding: 4px 11px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  font-size: 11.5px;
+}
+
 /* Actions under a finished answer. Hidden until the turn is hovered so the
    transcript stays quiet, but always reachable by keyboard. */
 .turn-actions {
@@ -781,28 +1180,100 @@ body {
   word-break: break-all;
 }
 
-/* ---------- rendered markdown ---------- */
+/* ---------- rendered markdown typography & scannable layout ---------- */
 
-.bubble p { margin: 0 0 8px; }
+.bubble p { margin: 0 0 8px; line-height: 1.55; }
 .bubble p:last-child { margin-bottom: 0; }
-.bubble h3, .bubble h4, .bubble h5, .bubble h6 {
-  margin: 10px 0 5px;
-  font-size: 12.5px;
-  font-weight: 600;
+
+.bubble h1, .bubble h2, .bubble h3, .bubble h4, .bubble h5, .bubble h6 {
+  margin: 14px 0 6px;
+  font-weight: 650;
+  color: var(--vscode-foreground);
+  line-height: 1.3;
 }
-.bubble ul, .bubble ol { margin: 0 0 8px; padding-left: 18px; }
-.bubble li { margin: 2px 0; }
-.bubble strong { font-weight: 600; color: var(--vscode-foreground); }
+.bubble h1 { font-size: 15px; border-bottom: 1px solid var(--hairline); padding-bottom: 4px; }
+.bubble h2 { font-size: 14px; border-bottom: 1px solid var(--hairline); padding-bottom: 3px; }
+.bubble h3 { font-size: 13px; color: var(--ag-accent-2); }
+.bubble h4 { font-size: 12.5px; }
+
+.bubble ul, .bubble ol {
+  margin: 6px 0 10px;
+  padding-left: 20px;
+}
+.bubble li {
+  margin: 3px 0;
+  line-height: 1.5;
+}
+.bubble li::marker {
+  color: var(--ag-accent-2);
+  font-weight: bold;
+}
+
+.bubble blockquote {
+  margin: 8px 0;
+  padding: 6px 12px;
+  border-left: 3px solid var(--ag-accent);
+  background: var(--ctl-fill);
+  border-radius: 0 6px 6px 0;
+  color: var(--muted);
+}
+
+.bubble hr {
+  border: none;
+  border-top: 1px solid var(--hairline);
+  margin: 12px 0;
+}
+
+.bubble strong { font-weight: 650; color: var(--vscode-foreground); }
 
 .bubble code {
   font-family: var(--vscode-editor-font-family, var(--ag-mono));
   font-size: 11.5px;
-  padding: 1px 4px;
-  border-radius: 3px;
-  background: color-mix(in srgb, var(--vscode-foreground) 10%, transparent);
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--vscode-foreground) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--vscode-foreground) 8%, transparent);
+  color: var(--ag-accent-2);
 }
 
-.md-url { color: var(--muted); font-size: 11px; }
+/* Sleek Clickable File Links & Web Links */
+.md-file-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin: 1px 2px;
+  padding: 2px 7px;
+  font-family: var(--ag-mono);
+  font-size: 11px;
+  color: var(--vscode-textLink-foreground, var(--ag-accent-2));
+  background: color-mix(in srgb, var(--ag-accent) 15%, transparent);
+  border: 1px solid color-mix(in srgb, var(--ag-accent) 35%, transparent);
+  border-radius: 4px;
+  text-decoration: none;
+  cursor: pointer;
+  vertical-align: baseline;
+  transition: all 120ms ease;
+  word-break: break-all;
+}
+
+.md-file-link:hover {
+  background: color-mix(in srgb, var(--ag-accent) 30%, transparent);
+  border-color: var(--ag-accent);
+  text-decoration: none;
+}
+
+.md-web-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--vscode-textLink-foreground, var(--ag-accent-2));
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  word-break: break-all;
+}
+.md-web-link:hover {
+  color: var(--ag-accent);
+}
 
 /* Code block: header strip with language + Copy, like Claude/Grok. */
 .md-code {
@@ -885,9 +1356,20 @@ body {
 .thinking {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 6px;
   color: var(--muted);
   font-size: 12px;
+}
+
+.thinking-phrase {
+  display: inline-block;
+  font-weight: 500;
+  color: var(--ag-accent-2);
+  transition: opacity 150ms ease, transform 150ms ease;
+}
+.thinking-phrase.fade {
+  opacity: 0.25;
+  transform: translateY(-1px);
 }
 
 .dots { display: inline-flex; gap: 3px; }
@@ -911,6 +1393,9 @@ body {
 
 @media (prefers-reduced-motion: reduce) {
   .dots span, .bubble.streaming::after { animation: none; }
+  .picker:not([hidden]) { animation: none; }
+  .pick, .pickico, .switch, .switch .knob, .slider-knob, .slider-fill,
+  .slider.dragging .slider-knob { transition: none; }
 }
 
 .empty {
@@ -1005,7 +1490,7 @@ body {
   resize: none;
   min-height: 38px;
   max-height: 40vh;
-  padding: 0 26px 8px 2px;   /* right gutter clears the mic */
+  padding: 0 4px 8px 2px;
   font: inherit;
   line-height: 1.45;
   color: var(--vscode-input-foreground);
@@ -1016,52 +1501,257 @@ body {
 
 #input::placeholder { color: var(--muted); opacity: 0.75; }
 
-/* ---------- pasted / attached images ---------- */
+/* ---------- context shelf: attached files, selections, images ---------- */
 
-.tray {
+.context-shelf {
   display: flex;
-  flex-wrap: wrap;
-  gap: 5px;
-  margin-bottom: 6px;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 132px;
+  overflow-y: auto;
+  padding: 7px 7px 2px;
 }
 
-.tray[hidden] { display: none; }
+.context-shelf[hidden] { display: none; }
 
-.chipimg {
+.context-shelf:empty { display: none; }
+
+.context-item {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr) 24px 24px;
+  align-items: center;
+  gap: 4px;
+  min-height: 40px;
+  padding: 4px 5px;
+  background: var(--surface);
+  border: 1px solid var(--hairline);
+  border-radius: 5px;
+  transition: border-color 120ms ease;
+}
+
+.context-item:focus-within {
+  border-color: var(--vscode-focusBorder, var(--ag-accent));
+}
+
+.context-item:hover {
+  border-color: color-mix(in srgb, var(--ag-accent) 50%, var(--hairline));
+}
+
+.context-icon {
+  text-align: center;
+  font-size: 12px;
+  line-height: 1;
+}
+
+.context-details {
+  min-width: 0;
+  padding: 2px;
+  text-align: left;
+  cursor: pointer;
+  color: inherit;
+  background: transparent;
+  border: none;
+  font: inherit;
+}
+
+.context-details:hover .context-title {
+  text-decoration: underline;
+}
+
+.context-title {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--vscode-foreground);
+}
+
+.context-meta {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  margin-top: 1px;
+  color: var(--muted);
+  font-size: 10.5px;
+}
+
+.context-meta .dirty-dot {
+  color: var(--vscode-editorOverviewRuler-modifiedForeground, #e2c08d);
+  font-weight: bold;
+}
+
+.context-open,
+.context-remove {
+  width: 24px;
+  height: 24px;
+  padding: 0;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  max-width: 160px;
-  padding: 2px 4px 2px 2px;
-  border: 1px solid var(--hairline);
-  border-radius: var(--ag-radius-md);
-  background: var(--surface);
-  font-size: 10.5px;
-  color: var(--muted);
-}
-
-.chipimg img {
-  width: 22px;
-  height: 22px;
-  object-fit: cover;
+  justify-content: center;
   border-radius: 4px;
-  flex: none;
+  cursor: pointer;
+  color: var(--muted);
+  background: transparent;
+  border: none;
+  font: inherit;
+  font-size: 12px;
+  transition: all 100ms ease;
 }
 
-.chipname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.context-open:hover {
+  background: var(--ctl-fill);
+  color: var(--vscode-foreground);
+}
 
-.chipx {
-  flex: none;
-  padding: 0 3px;
+.context-remove:hover {
+  background: var(--ctl-fill);
+  color: var(--vscode-errorForeground, #f14c4c);
+}
+
+.context-overflow {
+  padding: 4px 7px;
+  font-size: 10.5px;
+  color: var(--vscode-textLink-foreground);
+  background: transparent;
+  border: none;
+  cursor: pointer;
   font: inherit;
-  line-height: 1;
-  color: var(--muted);
+  font-size: 10.5px;
+  text-align: left;
+}
+
+.context-overflow:hover {
+  text-decoration: underline;
+}
+
+/* Inline code preview inside a context item */
+.context-preview {
+  grid-column: 1 / -1;
+  max-height: 180px;
+  overflow: auto;
+  margin: 4px 0 2px;
+  padding: 6px 8px;
+  font-family: var(--vscode-editor-font-family, var(--ag-mono));
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre;
+  background: var(--vscode-editor-background, #1e1e1e);
+  border-radius: 4px;
+  border: 1px solid var(--hairline);
+  color: var(--vscode-editor-foreground);
+}
+
+.context-preview-actions {
+  grid-column: 1 / -1;
+  display: flex;
+  gap: 8px;
+  padding: 2px 0 4px;
+}
+
+.context-preview-actions button {
+  padding: 2px 0;
+  font: inherit;
+  font-size: 10.5px;
+  color: var(--vscode-textLink-foreground);
   background: transparent;
   border: none;
   cursor: pointer;
 }
 
-.chipx:hover { color: var(--vscode-foreground); }
+.context-preview-actions button:hover {
+  text-decoration: underline;
+}
+
+/* Image attachment chip (kept compact) */
+.context-item-image {
+  grid-template-columns: 28px minmax(0, 1fr) 24px;
+}
+
+.context-item-image .context-thumb {
+  width: 24px;
+  height: 24px;
+  object-fit: cover;
+  border-radius: 4px;
+}
+
+/* Sent turn context summary (compact, non-interactive) */
+.turn-context {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-top: 6px;
+  padding: 6px 8px;
+  background: var(--ctl-fill);
+  border-radius: 5px;
+  font-size: 11px;
+}
+
+.turn-context-label {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+  margin-bottom: 2px;
+}
+
+.turn-context-file {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--vscode-foreground);
+  cursor: pointer;
+}
+
+.turn-context-file:hover {
+  text-decoration: underline;
+}
+
+.turn-context-file .ctx-icon {
+  font-size: 11px;
+  flex: none;
+}
+
+.turn-context-file .ctx-name {
+  font-weight: 500;
+}
+
+.turn-context-file .ctx-range {
+  color: var(--muted);
+  font-size: 10px;
+  font-family: var(--vscode-editor-font-family, monospace);
+}
+
+.turn-context-toggle {
+  margin-top: 3px;
+  padding: 0;
+  font: inherit;
+  font-size: 10.5px;
+  color: var(--vscode-textLink-foreground);
+  background: transparent;
+  border: none;
+  cursor: pointer;
+}
+
+.turn-context-toggle:hover {
+  text-decoration: underline;
+}
+
+.turn-context-code {
+  margin-top: 4px;
+  padding: 6px 8px;
+  font-family: var(--vscode-editor-font-family, var(--ag-mono));
+  font-size: 11px;
+  line-height: 1.4;
+  white-space: pre;
+  overflow-x: auto;
+  background: var(--vscode-editor-background, #1e1e1e);
+  border-radius: 4px;
+  border: 1px solid var(--hairline);
+  color: var(--vscode-editor-foreground);
+}
 
 /* Thumbnails inside a sent turn, so the transcript shows what agy received. */
 .turnimgs {
@@ -1076,32 +1766,25 @@ body {
   max-height: 120px;
   border: 1px solid var(--hairline);
   border-radius: 6px;
+  object-fit: cover;
 }
 
-/* Mic sits in the top-right of the text area, as in Claude Code. */
-.micbtn {
-  position: absolute;
-  top: 7px;
-  right: 8px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 22px;
-  height: 22px;
-  padding: 0;
-  color: var(--muted);
-  background: transparent;
-  border: none;
-  border-radius: 5px;
-  cursor: pointer;
+.md-img {
+  max-width: 100%;
+  max-height: 340px;
+  border-radius: var(--ag-radius-md);
+  border: 1px solid var(--border);
+  margin: 6px 0;
+  display: block;
+  object-fit: contain;
+  background: var(--surface);
 }
 
-.micbtn:hover {
-  color: var(--vscode-foreground);
-  background: color-mix(in srgb, var(--vscode-foreground) 10%, transparent);
+.micbtn[hidden] { display: none !important; }
+.micbtn.rec {
+  color: var(--vscode-errorForeground, #f14c4c);
+  animation: pulse 1s ease-in-out infinite;
 }
-
-.micbtn.rec { color: var(--vscode-errorForeground, #f14c4c); }
 
 .tools {
   display: flex;
@@ -1252,3 +1935,87 @@ body {
 .inline-reconnect:hover { color: var(--vscode-foreground); border-color: var(--border); }
 
 .chipbtn { display: inline-flex; align-items: center; }
+
+/* ---------- action menu ("/" button) and model menu, Claude Code style ---------- */
+
+.picker[data-kind="actions"] { padding-top: 0; }
+
+.picker-filter {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding: 6px 6px 4px;
+  background: inherit;
+}
+
+.picker-filter input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 5px 8px;
+  font: inherit;
+  font-size: 12px;
+  color: var(--vscode-input-foreground, var(--vscode-foreground));
+  background: var(--vscode-input-background, transparent);
+  border: 1px solid var(--vscode-input-border, var(--hairline));
+  border-radius: 6px;
+  outline: none;
+}
+
+.picker-filter input:focus { border-color: var(--vscode-focusBorder, var(--ag-accent)); }
+
+.picker-sec {
+  padding: 8px 14px 3px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.picker-sep {
+  height: 1px;
+  margin: 5px 10px;
+  background: var(--hairline);
+}
+
+/* Plain rows: name left, value right, no monospace — the way Claude's menu reads. */
+.picker[data-kind="actions"] .pick,
+.picker[data-kind="model"] .pick { padding: 5px 10px; margin: 0 5px; }
+
+.picker[data-kind="actions"] .pick .name,
+.picker[data-kind="effort"] .pick .name,
+.picker[data-kind="mode"] .pick .name,
+.picker[data-kind="model"] .pick .name {
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 400;
+  letter-spacing: 0;
+}
+
+.picker[data-kind="actions"] .pick .meta,
+.picker[data-kind="model"] .pick .meta { text-align: right; }
+
+.picker[data-kind="actions"] .pick.cmd .name { font-family: var(--vscode-editor-font-family, var(--ag-mono)); }
+
+.slider.disabled { cursor: default; opacity: 0.4; }
+
+/* "Gemini 3.1 Pro High": the level reads as part of the name, a step dimmer. */
+.modelchip .lvl { opacity: 0.7; }
+.modelchip { max-width: 170px; }
+@media (max-width: 300px) { .modelchip .lvl { display: none; } }
+
+.compact-divider {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 10px var(--pad);
+  font-size: 11px;
+  color: var(--muted);
+}
+.compact-divider::before,
+.compact-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--hairline);
+}
+
+.tools-notice.note .md-p:last-child,
+.tools-notice.note p:last-child { margin-bottom: 0; }

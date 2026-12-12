@@ -6,25 +6,23 @@ are excluded from the VSIX.
 
 ## Running
 
-Serve or open a suite and read `#result`:
-
 ```
-<browser> file:///<repo>/test/edge.suite.html
+npm test
 ```
 
-Each file prints `N passed, M failed` at the end. `controls.suite.html` and
-`queue.suite.html` need `window.__run()` called first — their queue checks are
-async, because the drain is deferred until after the turn's handler clears
-`busy`.
+`run.js` runs every suite in headless Chrome and the title checks in Node, and
+exits non-zero on any failure. It finds Chrome, Chromium or Edge on its own; set
+`CHROME` to use another one.
 
-Copy `panel.js`, `panel.css` and `markdown.js` next to the suite (as `panel.js`,
-`ag.css`, `markdown.js`) before running; the suites load them by those names.
+To debug one suite in a browser, copy `panel.js`, `panel.css` and `markdown.js`
+next to it (as `panel.js`, `ag.css`, `markdown.js`), open it, and read `#result`.
+`queue.suite.html` needs `window.__run()` called first: its checks are async.
 
 | Suite | Covers |
 |---|---|
-| `edge.suite.html` | 93 — escaping/XSS, markdown, tool rows, token counts, queue, slash, slider bounds, history, context, lifecycle |
-| `edge2.suite.html` | 46 — streaming, copy, composer keys, menu precedence, execution state, unicode, storms, empty state |
-| `panel.suite.html` | 32 — tools, skills, MCP, `@` mentions, `+` browser, attachments, dismissal |
+| `edge.suite.html` | escaping/XSS, markdown, tool rows, token counts, queue, slash, slider bounds, history, context, lifecycle |
+| `edge2.suite.html` | streaming, copy, composer keys, menu precedence, execution state, unicode, storms, empty state |
+| `panel.suite.html` | tools, skills, MCP, `@` mentions, `+` browser, attachments, dismissal |
 | `controls.suite.html` | inline slider and switches on menu rows |
 | `queue.suite.html` | queueing, stop, Esc, placeholder |
 

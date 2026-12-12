@@ -54,20 +54,21 @@ your Google AI Pro session.
 
 Each turn spawns one `agy` process and streams its NDJSON straight into the
 panel. Sessions live in agy's own store, so conversations you started in the
-terminal show up in **History** with the prompt they opened with.
+terminal show up in **History** with the name you gave them in `/rename`, or
+the prompt they opened with.
 
 The CLI is launched by absolute path with `shell: false` — nothing in a prompt
 or filename ever reaches a shell.
 
-There is no mid-turn steering, because agy cannot accept input while it works:
-`input-format` appears nowhere in its binary and `--prompt-interactive` needs a
-PTY. A follow-up waits for the turn instead of interrupting it.
+There is no mid-turn steering: a follow-up waits for the turn to finish instead
+of interrupting it.
 
 ## Settings
 
 | Setting | Default | Purpose |
 |---|---|---|
 | `antigravity.command` | `agy` | Full path to the CLI, if it isn't auto-detected from `~/AppData/Local/agy/bin` or `PATH`. |
+| `antigravity.autoCompact` | `100K` | Summarize a chat once its context reaches this size, so long chats use less quota. `off` uses agy's own threshold. |
 | `antigravity.printTimeout` | `30m` | How long one turn may run before agy gives up. agy's own default is 5m, which agentic turns (browser tests, builds) often exceed. A Go duration; `0` uses agy's default. |
 
 **Tool access** is on by default, so agy can read files and run commands in

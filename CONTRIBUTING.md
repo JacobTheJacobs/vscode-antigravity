@@ -23,6 +23,12 @@ npm run compile
 npm run lint
 ```
 
+   And the tests (needs Chrome, Chromium or Edge):
+
+```sh
+npm test
+```
+
 5. Press `F5` in VS Code to launch the extension development host.
 
 ## Manual QA

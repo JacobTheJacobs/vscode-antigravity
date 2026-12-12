@@ -2,17 +2,15 @@
  * Antigravity's slash-command catalog, surfaced by the in-panel navigator.
  *
  * Captured from the real `agy` TUI (35 entries) by the MIT-licensed
- * lyadhgod/antigravity-vscode project — reused with thanks. Commands like
- * /compact, /memory, /init and /cost do NOT exist in agy and are absent on
- * purpose.
+ * lyadhgod/antigravity-vscode project — reused with thanks. /compact,
+ * /init, /memory, /review and /export do not exist in agy; this panel
+ * implements them itself, the way Claude Code does, so they are native here.
  *
  * `target` is the honest part:
  *   native  — this extension implements it (works here).
  *   session — it only runs inside agy's interactive TUI. This panel drives
  *             `agy -p`, which has no TUI, so selecting one inserts the text
- *             rather than pretending it executed. /context and /usage (the
- *             token and quota views) are session-only, which is precisely why
- *             this panel cannot show a token counter.
+ *             rather than pretending it executed.
  */
 
 export interface SlashCommand {
@@ -27,17 +25,21 @@ export const SLASH_COMMANDS: SlashCommand[] = [
     // they genuinely take effect here. /mode and /attach are deliberately
     // absent — the composer has a chip and a + button for those, and a second
     // route to the same menu is clutter, not discoverability.
-    // /effort and /sandbox are intentionally NOT here: both live on the
-    // Execution menu (the effort chip), with Tool access alongside them. A
-    // second route in the command list was a duplicate, so it is gone.
+    // /effort and /sandbox are not here: the panel adds them as rows with
+    // their slider and switch on them (see renderSlashRows in panel.js).
     { name: '/add-dir', description: 'Show workspace folders in scope', target: 'native' },
     { name: '/agents', description: 'List custom agents (agy agents)', target: 'native' },
     { name: '/artifact', description: 'View and review artifacts', target: 'session' },
+    { name: '/compact', description: 'Summarize the conversation and continue from the summary', target: 'native' },
+    { name: '/init', description: 'Create or improve AGENTS.md for this codebase', target: 'native' },
+    { name: '/memory', description: 'Open AGENTS.md / GEMINI.md', target: 'native' },
+    { name: '/review', description: 'Review uncommitted changes', target: 'native' },
+    { name: '/export', description: 'Save the conversation as Markdown', target: 'native' },
     { name: '/btw', description: 'Ask a side question without interrupting the task', target: 'session' },
-    { name: '/changelog', description: 'Show release notes and changes', target: 'session' },
+    { name: '/changelog', description: 'Show agy release notes', target: 'native' },
     { name: '/clear', description: 'Clear the conversation and start a new one', target: 'native', alias: 'new' },
-    { name: '/config', description: 'Open the settings panel', target: 'session', alias: 'settings' },
-    { name: '/context', description: 'Visualize context usage (TUI only)', target: 'session' },
+    { name: '/config', description: 'Open Antigravity settings', target: 'native', alias: 'settings' },
+    { name: '/context', description: 'Show token usage of the last turn', target: 'native', alias: 'cost' },
     { name: '/copy', description: 'Copy the last response to the clipboard', target: 'native' },
     { name: '/credits', description: 'Show remaining credits and purchase link', target: 'session' },
     { name: '/diff', description: 'View uncommitted changes and per-turn diffs', target: 'session' },
@@ -54,9 +56,9 @@ export const SLASH_COMMANDS: SlashCommand[] = [
     { name: '/mcp', description: 'MCP servers agy will connect to', target: 'native' },
     { name: '/model', description: 'Set the active model', target: 'native' },
     { name: '/open', description: 'Open a file or view opened/edited files', target: 'session' },
-    { name: '/permissions', description: 'Manage tool permissions', target: 'session' },
+    { name: '/permissions', description: 'Open agy permission settings', target: 'native' },
     { name: '/planning', description: 'Plan before executing — for complex tasks', target: 'session' },
-    { name: '/rename', description: 'Rename the current conversation', target: 'session' },
+    { name: '/rename', description: 'Rename the current conversation', target: 'native' },
     { name: '/resume', description: 'Browse and resume past conversations', target: 'native', alias: 'switch' },
     { name: '/rewind', description: 'Rewind to a previous message', target: 'session', alias: 'undo' },
     { name: '/schedule', description: 'Run an instruction on a schedule', target: 'session' },
@@ -64,7 +66,7 @@ export const SLASH_COMMANDS: SlashCommand[] = [
     { name: '/statusline', description: 'Toggle or configure the statusline', target: 'session' },
     { name: '/tasks', description: 'View background tasks', target: 'session' },
     { name: '/title', description: 'Toggle a custom terminal window title', target: 'session' },
-    { name: '/usage', description: 'View model quota usage (TUI only)', target: 'session', alias: 'quota' },
+    { name: '/usage', description: 'Show quota left, context size and cache use', target: 'native', alias: 'quota' },
 ];
 
 /** Prefix matches rank above substring matches, so the closest command wins. */

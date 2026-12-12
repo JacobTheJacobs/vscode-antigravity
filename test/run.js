@@ -1,0 +1,87 @@
+/* Runs every panel suite in headless Chrome, plus the title checks in Node. */
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { spawnSync } = require('child_process');
+const { pathToFileURL } = require('url');
+
+const root = path.join(__dirname, '..');
+let failed = 0;
+
+/* ---------- titles (out/ is built by `npm test` first) ---------- */
+const { parseAnnotationTitle, pickTitle } = require(path.join(root, 'out', 'agy', 'titles.js'));
+const eq = (name, got, want) => {
+  if (got === want) return;
+  failed++;
+  console.log(`FAIL  node: ${name}: ${JSON.stringify(got)} [want ${JSON.stringify(want)}]`);
+};
+eq('quotes and accents', parseAnnotationTitle('title:"panel \\"quote\\" tést"'), 'panel "quote" tést');
+eq('octal bytes', parseAnnotationTitle('title: "caf\\303\\251 \\\\ x"'), 'café \\ x');
+eq('after other fields', parseAnnotationTitle('archived:true  title:"B"'), 'B');
+eq('no title', parseAnnotationTitle('archived:true  subtitle:"x"'), '');
+const t = { panel: 'panel', panelRenamedAt: 0, agy: 'agy', agyRenamedAt: 5 };
+eq('agy name beats an automatic title', pickTitle(t), 'agy');
+eq('a later panel rename wins', pickTitle({ ...t, panelRenamedAt: 9 }), 'panel');
+eq('an earlier panel rename loses', pickTitle({ ...t, panelRenamedAt: 2 }), 'agy');
+eq('never renamed in agy', pickTitle({ ...t, agy: '', agyRenamedAt: 0 }), 'panel');
+
+/* ---------- quota ---------- */
+const { parseQuota, supportsUsage } = require(path.join(root, 'out', 'agy', 'quota.js'));
+const usage = (...buckets) => JSON.stringify({ command: { data: { groups: [{ name: 'Gemini Models', description: 'Models within this group: Gemini 4 Hydrogen', buckets }] } } });
+const read = (b) => JSON.stringify((parseQuota(usage(b)) || [])[0]?.buckets[0]);
+eq('quota used up', read({ name: 'Weekly Limit Remaining', remaining_fraction: 0, reset_time: '2026-12-13T14:51:36Z' }),
+  JSON.stringify({ name: 'Weekly Limit', remaining: 0, resetAt: Date.UTC(2026, 11, 13, 14, 51, 36) }));
+eq('counted quota', read({ name: 'Daily', remaining_amount: '12' }), '{"name":"Daily","amount":12}');
+eq('a missing balance is not 0%', read({ name: 'Weekly Limit Remaining' }), undefined);
+eq('not JSON', parseQuota('Please sign in'), undefined);
+eq('an error reply', parseQuota('{"status":"ERROR"}'), undefined);
+eq('usage needs agy 1.5.22', ['1.5.21', '1.5.22', '1.5.29', '1.10.0', '2.0.0', 'dev'].map(supportsUsage).join(), 'false,true,true,true,true,false');
+
+/* ---------- lean defaults ---------- */
+const { chatEnv } = require(path.join(root, 'out', 'agy', 'lean.js'));
+const VAR = 'AGY_CLI_AUTO_COMPACT_OVERRIDE';
+eq('auto-compact values', ['100K', '0.5m', '80%', '90000', 'off', '', '0', 'x1', undefined].map((v) => chatEnv({}, v)[VAR] || '-').join(),
+  '100K,0.5M,80%,90000,-,-,-,-,-');
+eq('an exported value wins', chatEnv({ [VAR]: '800K' }, '100K')[VAR], '800K');
+
+/* ---------- panel suites ---------- */
+const candidates = [
+  process.env.CHROME, 'google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser', 'microsoft-edge',
+  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  'C:/Program Files/Google/Chrome/Application/chrome.exe',
+  'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
+].filter(Boolean);
+const onPath = (c) => /[\\/]/.test(c)
+  ? fs.existsSync(c)
+  : (process.env.PATH || '').split(path.delimiter).some((d) => fs.existsSync(path.join(d, c)));
+const chrome = candidates.find(onPath);
+if (!chrome) {
+  console.error('No Chrome, Chromium or Edge found. Set CHROME to its path.');
+  process.exit(1);
+}
+
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-panel-'));
+const media = path.join(root, 'media', 'agy');
+fs.copyFileSync(path.join(media, 'panel.js'), path.join(dir, 'panel.js'));
+fs.copyFileSync(path.join(media, 'markdown.js'), path.join(dir, 'markdown.js'));
+fs.copyFileSync(path.join(media, 'panel.css'), path.join(dir, 'ag.css'));
+
+for (const file of fs.readdirSync(__dirname).filter((f) => f.endsWith('.suite.html'))) {
+  const html = fs.readFileSync(path.join(__dirname, file), 'utf8') +
+    '\n<script>window.__run && window.__run();</script>\n';
+  fs.writeFileSync(path.join(dir, file), html);
+  const r = spawnSync(chrome, [
+    '--headless=new', '--disable-gpu', '--no-sandbox', '--user-data-dir=' + path.join(dir, 'profile'),
+    '--virtual-time-budget=15000', '--dump-dom', pathToFileURL(path.join(dir, file)).href,
+  ], { encoding: 'utf8', timeout: 90000, maxBuffer: 64 * 1024 * 1024 });
+  const m = /<pre id="result"[^>]*>([\s\S]*?)<\/pre>/.exec(r.stdout || '');
+  const lines = m ? m[1].split('\n') : [];
+  const bad = lines.filter((l) => /^FAIL|THREW/.test(l));
+  if (!lines.length) bad.push('no result: ' + (r.error ? r.error.message : 'the suite did not finish'));
+  failed += bad.length;
+  console.log(`${bad.length ? 'FAIL' : 'ok  '}  ${file}  ${lines.filter((l) => /^(PASS|FAIL)/.test(l)).length || lines.length} checks`);
+  bad.forEach((l) => console.log('      ' + l));
+}
+try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); } catch { /* Chrome may still hold it */ }
+console.log(failed ? `${failed} failed` : 'all passed');
+process.exit(failed ? 1 : 0);

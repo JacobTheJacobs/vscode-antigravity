@@ -1,398 +1,705 @@
 import * as vscode from 'vscode';
 import { spawn, ChildProcess } from 'node:child_process';
-import * as fs from 'node:fs';
-import { existsSync } from 'node:fs';
+import { promises as fs, existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import * as path from 'node:path';
 import { filterSlashCommands } from './slashCommands';
+import { parseAnnotationTitle, pickTitle } from './titles';
+import { parseQuota, supportsUsage } from './quota';
+import { LEAN_EFFORT, chatEnv } from './lean';
 
 const IS_WIN = process.platform === 'win32';
 
-/**
- * A docked chat panel for the Antigravity CLI (`agy`), styled after the Grok
- * sidebar rather than a terminal pane.
- *
- * `agy` speaks no protocol — only `agy -p "<prompt>"`, which prints the answer
- * to stdout token-by-token (verified: an eight-line reply arrived over ~1s, not
- * in one dump). So each turn spawns one process and streams its stdout into the
- * assistant bubble. There is no session state on the CLI side; --continue would
- * be the hook if we ever want history, but a fresh process per turn keeps the
- * failure surface tiny.
- */
-/** Where agy keeps one SQLite database per conversation; the file's UUID name
- *  is exactly the id `--conversation` accepts. */
+/** Where agy keeps one SQLite database per conversation. */
 function conversationsDir(): string {
     const home = (IS_WIN ? process.env.USERPROFILE : process.env.HOME) || homedir();
     return path.join(home, '.gemini', 'antigravity-cli', 'conversations');
 }
 
-/** Where agy writes conversation artifacts: generated images, and the .md
- *  wrappers that reference them. */
+/** Where agy's own /rename keeps a conversation's name. */
+function annotationsDir(): string {
+    return path.join(path.dirname(brainDir()), 'annotations');
+}
+
+/** Where agy writes conversation artifacts: generated images and .md wrappers. */
 function brainDir(): string {
     const home = (IS_WIN ? process.env.USERPROFILE : process.env.HOME) || homedir();
     return path.join(home, '.gemini', 'antigravity-cli', 'brain');
 }
 
+export interface ParsedModel {
+    id: string;
+    label: string;
+}
+
+/**
+ * `agy models` prints two tab-separated columns: the id agy accepts after
+ * `--model`, then the name it shows humans.
+ *
+ *     gemini-3.6-flash-high<TAB>Gemini 3.6 Flash (High)
+ *
+ * The label column is newer than this extension. The old header filter dropped
+ * every line containing whitespace — a tab is whitespace, so the whole list
+ * vanished and the picker said "No models available". Split the columns instead:
+ * the id is what we spawn with, the label is what we paint.
+ */
+function parseModels(output: string): ParsedModel[] {
+    return output
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .map((line) => line.replace(/^[-*•]\s*/, ''))
+        .filter((line) => line.length > 0)
+        .filter((line) => !/^available models:?$/i.test(line))
+        .map((line) => {
+            // Tab first; two-or-more spaces is the fallback for a column layout
+            // padded with spaces. A single space never splits — it would cut a
+            // one-column line in half.
+            const split = /\t|\s{2,}/.exec(line);
+            const id = split ? line.slice(0, split.index).trim() : line;
+            const label = split ? line.slice(split.index + split[0].length).trim() : '';
+            return { id, label };
+        })
+        .filter((m) => m.id.length > 0 && !/\s/.test(m.id));
+}
+
+/** Ids alone, for the paths that only care what to pass to `--model`. */
+function modelIds(models: ParsedModel[]): string[] {
+    return models.map((m) => m.id);
+}
+
+/** Id-to-name map for the panel; ids without a name are simply absent. */
+function modelLabelMap(models: ParsedModel[]): Record<string, string> {
+    const map: Record<string, string> = {};
+    for (const m of models) {
+        if (m.label) map[m.id] = m.label;
+    }
+    return map;
+}
+
+function modelEncodesEffort(model: string): boolean {
+    const m = model.trim();
+    if (!m) return false;
+    return (
+        /\((?:low|medium|high|xhigh|max|thinking)\)$/i.test(m) ||
+        /-(?:low|medium|high|xhigh|max|thinking)$/i.test(m) ||
+        /^claude-/i.test(m) ||
+        /^gpt-/i.test(m)
+    );
+}
+
+function validateMode(mode: string): string {
+    const m = String(mode || '').trim();
+    return ['plan', 'accept-edits'].includes(m) ? m : '';
+}
+
+function validateEffort(effort: string): string {
+    const e = String(effort || '').trim();
+    return ['low', 'medium', 'high', 'xhigh', 'max'].includes(e) ? e : '';
+}
+
+function validateSessionId(id: string): string {
+    const s = String(id || '').trim();
+    return /^[a-zA-Z0-9_-]+$/.test(s) ? s : '';
+}
+
+/**
+ * What /compact asks for. The reply becomes the only thing the next agy
+ * conversation knows about this one, so it has to stand on its own.
+ */
+const COMPACT_PROMPT =
+    'Summarize this conversation so it can continue in a fresh session that ' +
+    'has no other memory of it. Do not call any tools. Cover: the goal and the ' +
+    'user\'s explicit requests; decisions made and why; files, functions and ' +
+    'commands that matter (exact paths and names); what is done; what is still ' +
+    'open or broken; and the next step. Be dense and specific. Reply with the ' +
+    'summary only.';
+
+const INIT_PROMPT =
+    'Analyze this codebase and create an AGENTS.md file at the workspace root ' +
+    '(or improve the existing one) for future agent sessions. Include: build, ' +
+    'test, lint and run commands; how to run a single test; and the high-level ' +
+    'architecture that takes reading several files to understand. Keep it ' +
+    'concise and do not list things that are obvious from the file tree.';
+
+const REVIEW_PROMPT =
+    'Review the uncommitted changes in this repository (run git status and git ' +
+    'diff). Report correctness bugs first, then risky or unclear code, with ' +
+    'file:line references. Do not edit any files.';
+
+interface RunOptions {
+    /** What the transcript shows for the user turn, when it is not the prompt. */
+    display?: string;
+    /** This turn is a /compact summary: on success, start fresh from it. */
+    compact?: boolean;
+}
+
 const IMAGE_EXT = /\.(png|jpe?g|gif|webp|bmp|svg)$/i;
 const VIDEO_EXT = /\.(mp4|webm|mov|m4v)$/i;
+
+export interface CodeContextRange {
+    startLine: number;
+    endLine: number;
+    text: string;
+}
+
+export interface CodeContextItem {
+    id: string;
+    kind?: 'file' | 'selection' | 'folder' | 'image' | 'terminal' | 'problem';
+    uri: string;
+    relativePath: string;
+    languageId: string;
+    documentVersion: number;
+    isDirty: boolean;
+    ranges: CodeContextRange[];
+    sizeBytes?: number;
+    fileCount?: number;
+}
+
+interface CachedTurn {
+    role: string;
+    text: string;
+}
+
+interface CachedConversation {
+    id: string;
+    title: string;
+    /** Set when the user renamed it in the panel, as opposed to auto-titling. */
+    renamedAt?: number;
+    lastAccessedAt: number;
+    turns: CachedTurn[];
+}
+
+/**
+ * Thread-safe serialised conversation repository.
+ * Keeps workspace transcripts in workspaceState with explicit LRU eviction.
+ */
+export class ConversationRepository {
+    private writeChain = Promise.resolve();
+
+    constructor(private readonly workspaceState: vscode.Memento) {}
+
+    /**
+     * Copy transcripts and titles from the pre-4.1.4 globalState keys. Without
+     * this, upgrading hid every saved reply and title. Runs once per workspace;
+     * the legacy keys are left in place for other workspaces to migrate from.
+     */
+    public async migrateLegacy(globalState: vscode.Memento): Promise<void> {
+        const FLAG = 'antigravity.legacyMigrated';
+        if (this.workspaceState.get<boolean>(FLAG, false)) return;
+        const transcripts = globalState.get<Record<string, CachedTurn[]>>('antigravity.transcripts', {});
+        const titles = globalState.get<Record<string, string>>('antigravity.titles', {});
+        const ids = new Set([...Object.keys(transcripts), ...Object.keys(titles)]);
+        if (ids.size) {
+            await this.enqueueWrite(async () => {
+                const store = this.workspaceState.get<Record<string, CachedConversation>>('antigravity.conversations', {});
+                for (const id of ids) {
+                    if (store[id]) continue;
+                    store[id] = {
+                        id,
+                        title: titles[id] || '',
+                        lastAccessedAt: 0,
+                        turns: (transcripts[id] || []).slice(-60),
+                    };
+                }
+                const keys = Object.keys(store);
+                if (keys.length > 40) {
+                    keys.map((k) => store[k])
+                        .sort((a, b) => a.lastAccessedAt - b.lastAccessedAt)
+                        .slice(0, keys.length - 40)
+                        .forEach((item) => { delete store[item.id]; });
+                }
+                await this.workspaceState.update('antigravity.conversations', store);
+            });
+        }
+        await this.workspaceState.update(FLAG, true);
+    }
+
+    private enqueueWrite<T>(op: () => Promise<T>): Promise<T> {
+        const promise = this.writeChain.then(op, op);
+        this.writeChain = promise.then(() => {}, () => {});
+        return promise;
+    }
+
+    public async saveTurn(id: string, role: 'user' | 'assistant', text: string, titleHint?: string): Promise<void> {
+        if (!id || !text.trim()) return;
+        return this.enqueueWrite(async () => {
+            const store = this.workspaceState.get<Record<string, CachedConversation>>('antigravity.conversations', {});
+            const existing = store[id] || {
+                id,
+                title: titleHint || text.trim().slice(0, 60),
+                lastAccessedAt: Date.now(),
+                turns: [],
+            };
+            existing.lastAccessedAt = Date.now();
+            if (titleHint && (!existing.title || existing.title.startsWith('Untitled'))) {
+                existing.title = titleHint;
+            }
+            existing.turns.push({ role, text });
+            existing.turns = existing.turns.slice(-60);
+            store[id] = existing;
+
+            const keys = Object.keys(store);
+            if (keys.length > 40) {
+                const sorted = keys
+                    .map((k) => store[k])
+                    .filter(Boolean)
+                    .sort((a, b) => a.lastAccessedAt - b.lastAccessedAt);
+                const toRemove = sorted.slice(0, keys.length - 40);
+                for (const item of toRemove) {
+                    delete store[item.id];
+                }
+            }
+            await this.workspaceState.update('antigravity.conversations', store);
+        });
+    }
+
+    public getSavedTurns(id: string): CachedTurn[] {
+        if (!id) return [];
+        const store = this.workspaceState.get<Record<string, CachedConversation>>('antigravity.conversations', {});
+        const item = store[id];
+        if (item) {
+            item.lastAccessedAt = Date.now();
+            return item.turns || [];
+        }
+        return [];
+    }
+
+    public getTitle(id: string): string {
+        if (!id) return '';
+        const store = this.workspaceState.get<Record<string, CachedConversation>>('antigravity.conversations', {});
+        return store[id]?.title || '';
+    }
+
+    public getRenamedAt(id: string): number {
+        const store = this.workspaceState.get<Record<string, CachedConversation>>('antigravity.conversations', {});
+        return store[id]?.renamedAt || 0;
+    }
+
+    public async setTitle(id: string, title: string, renamed = false): Promise<void> {
+        if (!id || !title.trim()) return;
+        return this.enqueueWrite(async () => {
+            const store = this.workspaceState.get<Record<string, CachedConversation>>('antigravity.conversations', {});
+            const existing = store[id] || { id, title: '', lastAccessedAt: Date.now(), turns: [] };
+            existing.title = title.trim().slice(0, 60);
+            if (renamed) existing.renamedAt = Date.now();
+            store[id] = existing;
+            await this.workspaceState.update('antigravity.conversations', store);
+        });
+    }
+}
+
+/** Immutable state snapshot representing an active execution run. */
+interface ActiveRun {
+    id: number;
+    child: ChildProcess;
+    conversationIdAtStart: string;
+    epoch: number;
+    /** What the user sees: their text, or the command (/init) that made it. */
+    prompt: string;
+    /** What agy was asked; a retry must resend this, not the display text. */
+    input: string;
+    opts: RunOptions;
+    assistantText: string;
+    pendingTurns: Array<{ role: 'user' | 'assistant'; text: string }>;
+    toolDenied: boolean;
+    reportedError: boolean;
+    finalised: boolean;
+}
 
 export class AgyChatViewProvider implements vscode.WebviewViewProvider {
     public static readonly viewId = 'antigravity.chat';
 
     private view?: vscode.WebviewView;
-    private current?: ChildProcess;
-    /** Conversation to resume. Empty means "start fresh on the next turn". */
+    private repository!: ConversationRepository;
+    private activeRun?: ActiveRun;
+    private nextRunId = 1;
     private conversationId = '';
-    /** Once a turn has run in this session, later turns continue it with -c. */
     private started = false;
-    /**
-     * Bumped by every session reset (New, /clear, resume).
-     *
-     * captureTitle() runs when the process closes, which can be AFTER the user
-     * has already started a new conversation — killing the child makes it close
-     * immediately. Without this, clicking New mid-turn let the dying run write
-     * its conversation id back and silently resurrect the chat the user just
-     * cleared.
-     */
     private epoch = 0;
-    /** Disambiguates images pasted within the same millisecond. */
     private pasteSeq = 0;
-    /** When the current turn started, so freshMedia() can tell what it wrote
-     *  apart from every picture generated earlier. */
     private runStartedAt = 0;
-    /** Set when any tool in this turn came back ERROR. */
-    private toolDenied = false;
-    /** Set when a result event already reported a specific error, so the close
-     *  handler does not stack a generic one on top. */
-    private reportedError = false;
-    /**
-     * This turn's two sides, held until the conversation has an id.
-     *
-     * A fresh conversation does not have one until the process closes and
-     * captureTitle spots the new .db, which is AFTER the result arrives — so
-     * saving on the spot would file both turns under an empty key and lose
-     * them.
-     */
-    private pendingTurns: { role: string; text: string }[] = [];
-    /** This turn's prompt, so the title can be set the moment the stream
-     *  reveals the conversation id. */
-    private pendingPrompt = '';
+    /** Set by /compact; prepended to the first prompt of the next conversation. */
+    private compactSummary = '';
+    private availabilityService = new ModelAvailabilityService();
+    /** Set once the probe finds an agy that has `agy usage`. */
+    private canReadQuota = false;
+    private quotaChild?: ChildProcess;
 
-    constructor(private readonly context: vscode.ExtensionContext) {}
+    constructor(private readonly context: vscode.ExtensionContext) {
+        this.repository = new ConversationRepository(context.workspaceState);
+        void this.repository.migrateLegacy(context.globalState);
+    }
 
     private get model(): string {
         return this.context.globalState.get<string>('antigravity.model', '');
     }
 
-    /** '' = Auto (agy's own default), else 'plan' | 'accept-edits'. */
     private get mode(): string {
         return this.context.globalState.get<string>('antigravity.mode', '');
     }
 
-    /** '' = the CLI default, else 'low' | 'medium' | 'high'. */
     private get effort(): string {
-        return this.context.globalState.get<string>('antigravity.effort', '');
+        return this.context.globalState.get<string>('antigravity.effort', LEAN_EFFORT);
     }
 
     private get sandbox(): boolean {
         return this.context.globalState.get<boolean>('antigravity.sandbox', false);
     }
 
-    /**
-     * Whether agy may run its tools without asking.
-     *
-     * Print mode starts in permission_mode "request-review", and there is no
-     * way to answer a review from a webview — so list_dir, view_file and
-     * run_command all come back ERROR. Measured: the same prompt gives
-     * list_dir:ERROR by default and list_dir:DONE with
-     * --dangerously-skip-permissions, which flips the mode to always-proceed.
-     *
-     * The flag auto-approves writes and shell commands as well as reads, which
-     * is why the panel says so on first use rather than leaving it to be
-     * discovered. --mode accept-edits does NOT do this; it was checked and
-     * leaves permission_mode untouched.
-     */
     private get tools(): boolean {
-        // Default ON. Off, the panel cannot read a file or run a command —
-        // which is most of what anyone opens it for — and the only recovery was
-        // to fail a turn, read an explanation, click a button and ask again.
-        // A tool-less agent is not a safer product, it is a broken one.
-        //
-        // Turning it OFF is remembered as a real choice: nothing here ever
-        // flips it back.
         return this.context.globalState.get<boolean>('antigravity.tools', true);
     }
 
-    /** Has the user ever made this choice themselves? */
     private get toolsChosen(): boolean {
         return this.context.globalState.get<boolean>('antigravity.toolsChosen', false);
     }
 
-    /**
-     * Reset to a specific conversation ('' = fresh).
-     *
-     * Clears pendingTurns, which is the bug this centralises away: a turn
-     * buffered while a fresh conversation had no id would otherwise be flushed
-     * into whatever conversation the user switched to next, cross-contaminating
-     * the saved transcript.
-     */
-    private resetTo(id: string): void {
-        this.kill();
+    private isActive(run: ActiveRun): boolean {
+        return this.activeRun === run && !run.finalised && run.epoch === this.epoch;
+    }
+
+    private async killActiveRun(): Promise<void> {
+        if (!this.activeRun) return;
+        const run = this.activeRun;
+        run.finalised = true;
+        this.activeRun = undefined;
+        const child = run.child;
+        try {
+            if (IS_WIN && child.pid) {
+                spawn('taskkill', ['/pid', String(child.pid), '/T', '/F']);
+            } else {
+                child.kill('SIGTERM');
+            }
+        } catch {
+            /* best effort */
+        }
+        await new Promise<void>((res) => {
+            if (child.killed || child.exitCode !== null) {
+                res();
+                return;
+            }
+            const timer = setTimeout(res, 2000);
+            child.once('close', () => {
+                clearTimeout(timer);
+                res();
+            });
+        });
+    }
+
+    private async resetTo(id: string): Promise<void> {
+        await this.killActiveRun();
         this.epoch++;
         this.conversationId = id;
         this.started = false;
-        this.pendingTurns = [];
-        this.pendingPrompt = '';
+        this.compactSummary = '';
         this.post({ type: 'resumed', id });
     }
 
-    /** Start a fresh conversation (command palette + /clear). */
-    public newSession(): void {
-        this.resetTo('');
+    public async newSession(): Promise<void> {
+        await this.resetTo('');
     }
 
-    /** Send a prompt from outside the panel (Ask About Selection). */
+    public async addEditorSelections(editor: vscode.TextEditor): Promise<void> {
+        const ranges = editor.selections
+            .filter((selection) => !selection.isEmpty)
+            .map((selection) => ({
+                startLine: selection.start.line + 1,
+                endLine: selection.end.line + 1,
+                text: editor.document.getText(selection),
+            }));
+
+        if (!ranges.length) return;
+
+        const item: CodeContextItem = {
+            id: String(Date.now()) + '-' + Math.random().toString(36).slice(2, 7),
+            uri: editor.document.uri.toString(),
+            relativePath: vscode.workspace.asRelativePath(editor.document.uri, false),
+            languageId: editor.document.languageId,
+            documentVersion: editor.document.version,
+            isDirty: editor.document.isDirty,
+            ranges,
+        };
+
+        if (this.view) {
+            this.view.show?.(true);
+        } else {
+            await vscode.commands.executeCommand('antigravity.chat.focus');
+        }
+        this.post({
+            type: 'addCodeContext',
+            item,
+        });
+    }
+
+    public async addFileContext(uri: vscode.Uri): Promise<void> {
+        let sizeBytes = 0;
+        try {
+            const stat = await vscode.workspace.fs.stat(uri);
+            sizeBytes = stat.size;
+        } catch { /* best effort */ }
+
+        const item: CodeContextItem = {
+            id: String(Date.now()) + '-' + Math.random().toString(36).slice(2, 7),
+            kind: 'file',
+            uri: uri.toString(),
+            relativePath: vscode.workspace.asRelativePath(uri, false),
+            languageId: '',
+            documentVersion: 0,
+            isDirty: false,
+            ranges: [],
+            sizeBytes,
+        };
+
+        if (this.view) {
+            this.view.show?.(true);
+        } else {
+            await vscode.commands.executeCommand('antigravity.chat.focus');
+        }
+        this.post({ type: 'addCodeContext', item });
+    }
+
+    public async addFolderContext(uri: vscode.Uri): Promise<void> {
+        let fileCount = 0;
+        try {
+            const entries = await vscode.workspace.fs.readDirectory(uri);
+            fileCount = entries.filter(([, type]) => type === vscode.FileType.File).length;
+        } catch { /* best effort */ }
+
+        const item: CodeContextItem = {
+            id: String(Date.now()) + '-' + Math.random().toString(36).slice(2, 7),
+            kind: 'folder',
+            uri: uri.toString(),
+            relativePath: vscode.workspace.asRelativePath(uri, false),
+            languageId: '',
+            documentVersion: 0,
+            isDirty: false,
+            ranges: [],
+            fileCount,
+        };
+
+        if (this.view) {
+            this.view.show?.(true);
+        } else {
+            await vscode.commands.executeCommand('antigravity.chat.focus');
+        }
+        this.post({ type: 'addCodeContext', item });
+    }
+
     public async ask(text: string): Promise<void> {
         if (this.view) {
             this.view.show?.(true);
         } else {
             await vscode.commands.executeCommand('antigravity.chat.focus');
         }
-        // The webview echoes the user turn, so the transcript matches what ran.
         this.post({ type: 'externalPrompt', text });
-        this.run(text);
+        await this.run(text);
     }
 
-    /**
-     * Fix a stored model id that agy rejects, in place.
-     *
-     * The value usually lost its vendor prefix in an older build, so the fix is
-     * to find the real id whose prefix-stripped form matches and switch to it —
-     * "opus-4-6-thinking" becomes "claude-opus-4-6-thinking", which works. Runs
-     * `agy models` for the authoritative list. Falls back to the default only
-     * when no id matches at all.
-     */
-    private repairModel(bad: string): void {
+    private repairModel(bad: string, originalErr?: string): void {
         const cli = this.resolveAgy();
+        let settled = false;
         const giveUp = (msg: string) => {
+            if (settled) return;
+            settled = true;
             this.context.globalState.update('antigravity.model', '');
-            this.post({ type: 'models', models: [], current: '' });
+            // Reset the selection, not the menu — we have no fresher list than
+            // the one the panel is already showing.
+            this.post({ type: 'models', current: '' });
             this.post({ type: 'error', text: msg });
         };
         if (!cli) {
-            giveUp('The selected model is not available; reset to the default. Send again to use it.');
+            giveUp('The selected model is not available; reset to default.');
             return;
         }
         let child: ChildProcess;
         try {
             child = spawn(cli, ['models'], { shell: false, stdio: ['ignore', 'pipe', 'pipe'], env: process.env });
         } catch {
-            giveUp('The selected model is not available; reset to the default. Send again to use it.');
+            giveUp('The selected model is not available; reset to default.');
             return;
         }
+        const timer = setTimeout(() => {
+            try { child.kill(); } catch { /* already gone */ }
+            giveUp('The selected model is not available; reset to default.');
+        }, 10000);
+
         let out = '';
         child.stdout?.on('data', (b) => { out += b.toString('utf8'); });
-        child.on('error', () => giveUp('The selected model is not available; reset to the default.'));
+        // Drained, not ignored: an unread pipe fills and stalls the child.
+        child.stderr?.resume();
+        child.on('error', () => {
+            clearTimeout(timer);
+            giveUp('The selected model is not available; reset to default.');
+        });
         child.on('close', () => {
-            const ids = out.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !/\s/.test(l));
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            const parsed = parseModels(out);
+            const ids = modelIds(parsed);
+            const labels = modelLabelMap(parsed);
             const strip = (m: string) => m.replace(/^(gemini|claude|gpt|gpt-oss)-/, '');
-            // Exact first, then prefix-stripped, then a suffix match as a last try.
-            const match = ids.find((m) => m === bad)
-                || ids.find((m) => strip(m) === bad)
-                || ids.find((m) => strip(m) === strip(bad))
-                || ids.find((m) => m.endsWith('-' + bad) || m.endsWith(bad));
-            if (match) {
-                this.context.globalState.update('antigravity.model', match);
-                this.post({ type: 'models', models: ids, current: match });
+            const altMatch = ids.find((m) => m !== bad && (strip(m) === bad || strip(m) === strip(bad) || m.endsWith('-' + bad)));
+
+            if (altMatch) {
+                this.context.globalState.update('antigravity.model', altMatch);
+                this.post({ type: 'models', models: ids, modelLabels: labels, current: altMatch });
                 this.post({
                     type: 'error',
-                    text: 'Updated the saved model id to "' + match + '". Send again — it will work now.',
+                    text: 'Updated saved model ID to "' + altMatch + '". Send again to use it.',
                 });
             } else {
                 this.context.globalState.update('antigravity.model', '');
-                this.post({ type: 'models', models: ids, current: '' });
+                this.post({ type: 'models', models: ids, modelLabels: labels, current: '' });
+                const reason = originalErr ? originalErr.split(/\r?\n/)[0] : 'Model "' + bad + '" is not available on your agy CLI.';
                 this.post({
                     type: 'error',
-                    text: 'That model is not one agy offers; reset to the default. Send again, or ' +
-                        'pick another from the model chip.',
+                    text: reason + ' Reset to Default.',
                 });
             }
         });
     }
 
-    /** `agy models` — the real list, not a hardcoded one. */
-    private listModels(open = false): void {
+    private listModels(open = false, requestId?: string): void {
         const cli = this.resolveAgy();
-        // Must always answer. The picker opens on "Loading models…" and waits
-        // for this reply; returning silently left it spinning forever. That
-        // became reachable the moment resolveAgy stopped falling back to the
-        // bare name "agy", so the security fix created this path.
+        // Every path must answer: the picker opens on "Loading models…" and
+        // waits for this reply. `reason` is what the empty state shows instead
+        // of guessing between "no agy" and "no output".
+        const empty = (reason: string) => {
+            this.post({ type: 'models', models: [], modelLabels: {}, current: this.model, reason, open, requestId });
+        };
         if (!cli) {
-            this.post({ type: 'models', models: [], current: this.model, open });
+            empty('agy was not found. Set "antigravity.command" to its full path.');
             return;
         }
         let child: ChildProcess;
+        let settled = false;
         try {
             child = spawn(cli, ['models'], { shell: false, stdio: ['ignore', 'pipe', 'pipe'], env: process.env });
         } catch {
-            this.post({ type: 'models', models: [], current: this.model, open });
+            empty('Could not run "' + cli + ' models".');
             return;
         }
+        const timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            try { child.kill(); } catch { /* already gone */ }
+            empty('"agy models" timed out after 10s.');
+        }, 10000);
         let out = '';
+        let err = '';
         child.stdout?.on('data', (b) => { out += b.toString('utf8'); });
-        child.on('error', () => this.post({ type: 'models', models: [], current: this.model, open }));
+        // agy narrates on stderr ("Fetching available models…"). Read it so the
+        // pipe cannot fill and stall the child, and so a real failure is legible.
+        child.stderr?.on('data', (b) => { err += b.toString('utf8'); });
+        child.on('error', () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            empty('Could not run "' + cli + ' models".');
+        });
         child.on('close', () => {
-            const models = out
-                .split(/\r?\n/)
-                .map((l) => l.trim())
-                // Drop blanks and any header line ("Available models:"); a model
-                // id never contains a space, so that alone separates them.
-                .filter((l) => l && !/\s/.test(l));
-            this.post({ type: 'models', models, current: this.model, open });
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            const parsed = parseModels(out);
+            if (!parsed.length) {
+                const last = err.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).pop();
+                empty(last || '"agy models" returned nothing.');
+                return;
+            }
+            this.post({
+                type: 'models',
+                models: modelIds(parsed),
+                modelLabels: modelLabelMap(parsed),
+                current: this.model,
+                availability: this.availabilityService.getAvailabilityRecord(),
+                open,
+                requestId,
+            });
         });
     }
 
-    /**
-     * A conversation's own first user request, used as its name.
-     *
-     * Every row in History read "started in terminal" because titles only
-     * existed for conversations this panel had started. agy writes the real
-     * prompt into its transcript, wrapped in <USER_REQUEST>, so the name is
-     * recoverable for conversations we never saw: 41 of 45 on this machine,
-     * and the remaining 4 have no transcript at all.
-     *
-     * Scraping the SQLite store was tried first and rejected — every
-     * conversation returned the same system-prompt sentence.
-     */
-    private conversationTitle(id: string): string {
+    /** The name to show: the latest rename, else the panel's title, else the first prompt. */
+    private async sessionTitle(id: string): Promise<string> {
+        let agy = '';
+        let agyRenamedAt = 0;
+        try {
+            const file = path.join(annotationsDir(), id + '.pbtxt');
+            agy = parseAnnotationTitle(await fs.readFile(file, 'utf8'));
+            agyRenamedAt = (await fs.stat(file)).mtimeMs;
+        } catch { /* never renamed in agy */ }
+        return pickTitle({
+            panel: this.repository.getTitle(id),
+            panelRenamedAt: this.repository.getRenamedAt(id),
+            agy,
+            agyRenamedAt,
+        }) || this.conversationTitle(id);
+    }
+
+    private async conversationTitle(id: string): Promise<string> {
         const file = path.join(brainDir(), id, '.system_generated', 'logs', 'transcript.jsonl');
         let head = '';
         try {
-            // The first record is the user's opening turn, so read a bounded
-            // head rather than a transcript that can run to megabytes.
-            const fd = fs.openSync(file, 'r');
+            const handle = await fs.open(file, 'r');
             try {
                 const buf = Buffer.alloc(64 * 1024);
-                const n = fs.readSync(fd, buf, 0, buf.length, 0);
-                head = buf.toString('utf8', 0, n);
+                const { bytesRead } = await handle.read(buf, 0, buf.length, 0);
+                head = buf.toString('utf8', 0, bytesRead);
             } finally {
-                fs.closeSync(fd);
+                await handle.close();
             }
         } catch {
             return '';
         }
-        // Parse the record, do NOT regex the raw file. content is a JSON string,
-        // so its newlines and tabs are the two-character escapes \n and \t —
-        // regexing the bytes put those in the title literally, and a prompt
-        // pasted from a table came out as "\nrepo\tbranch\tfiles\tstack\n...".
         let content = '';
         for (const line of head.split(/\r?\n/)) {
             const t = line.trim();
-            if (!t.startsWith('{')) { continue; }
+            if (!t.startsWith('{')) continue;
             let rec: { type?: string; content?: unknown };
-            try { rec = JSON.parse(t); } catch { continue; }   // last line may be cut
+            try { rec = JSON.parse(t); } catch { continue; }
             if (rec.type === 'USER_INPUT' && typeof rec.content === 'string') {
                 content = rec.content;
                 break;
             }
         }
-        if (!content) { return ''; }
+        if (!content) return '';
 
         const m = /<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/.exec(content);
-        if (!m) { return ''; }
+        if (!m) return '';
         const one = m[1].replace(/\s+/g, ' ').trim();
-        if (!one) { return ''; }
+        if (!one) return '';
         return one.length > 90 ? one.slice(0, 89) + '…' : one;
     }
 
-    /**
-     * The panel's own record of turns it rendered.
-     *
-     * agy keeps prompts and tool calls in its transcript but not its replies —
-     * those live only in a protobuf blob inside a WAL-backed SQLite, which
-     * would mean shipping a WASM SQLite plus a decoder for an undocumented
-     * schema, and would rot on any agy release. The panel already HAS the
-     * answers at the moment it renders them, so it keeps them.
-     *
-     * Conversations started in the terminal still fall back to agy's
-     * transcript, which is why replayConversation stays.
-     */
-    private saveTurn(role: 'user' | 'assistant', text: string): void {
-        if (!text.trim()) { return; }
-        this.pendingTurns.push({ role, text });
-        if (this.conversationId) { this.flushTurns(); }
-    }
-
-    /**
-     * Learn the conversation id from agy's own stream.
-     *
-     * Replaces diffing the conversations directory for a new .db, which assumed
-     * exactly one appeared per turn. With tool access on, a turn spawns
-     * background tasks that create their own databases, so that assumption
-     * broke — the id was never captured, the title never set, and the buffered
-     * turns never flushed. Then resume read the conversation as "terminal" and
-     * showed no replies, for a conversation the panel had just run.
-     */
-    private adoptConversation(id: string): void {
-        if (!id || id === this.conversationId) { return; }
+    private adoptConversation(run: ActiveRun, id: string): void {
+        if (!id || !this.isActive(run)) return;
+        const known = this.conversationId === id;
         this.conversationId = id;
         this.started = true;
-        // Title it from this turn's prompt if it has none yet, so History names
-        // it even though captureTitle's filesystem path no longer runs.
-        if (this.pendingPrompt) {
-            const titles = { ...this.context.globalState.get<Record<string, string>>('antigravity.titles', {}) };
-            if (!titles[id]) {
-                titles[id] = this.pendingPrompt.replace(/\s+/g, ' ').trim().slice(0, 60);
-                this.context.globalState.update('antigravity.titles', titles);
-            }
+        // The summary is now part of this conversation's first prompt.
+        this.compactSummary = '';
+        // Every stream event carries the id. Only a conversation without a
+        // title gets one, so resuming never renames it to the latest prompt.
+        if (!known && run.prompt && !this.repository.getTitle(id)) {
+            this.repository.setTitle(id, run.prompt.replace(/\s+/g, ' ').trim().slice(0, 60));
         }
-        this.flushTurns();
+        this.flushTurns(run);
     }
 
-    /** Write the buffered turns once the conversation has an id. */
-    private flushTurns(): void {
+    private flushTurns(run: ActiveRun): void {
         const id = this.conversationId;
-        if (!id || !this.pendingTurns.length) { return; }
-        const queued = this.pendingTurns;
-        this.pendingTurns = [];
-        const all = this.context.globalState.get<Record<string, { role: string; text: string }[]>>(
-            'antigravity.transcripts', {});
-        const turns = all[id] || [];
-        turns.push(...queued);
-        // Bounded on both axes: 60 turns per conversation, 40 conversations.
-        // globalState is not a database, and a runaway store would slow every
-        // activation.
-        all[id] = turns.slice(-60);
-        const ids = Object.keys(all);
-        if (ids.length > 40) {
-            for (const old of ids.slice(0, ids.length - 40)) { delete all[old]; }
+        if (!id || !run.pendingTurns.length) return;
+        const turns = [...run.pendingTurns];
+        run.pendingTurns = [];
+        for (const t of turns) {
+            this.repository.saveTurn(id, t.role as 'user' | 'assistant', t.text, run.prompt);
         }
-        this.context.globalState.update('antigravity.transcripts', all);
     }
 
-    private savedTurns(id: string): { role: string; text: string }[] {
-        const all = this.context.globalState.get<Record<string, { role: string; text: string }[]>>(
-            'antigravity.transcripts', {});
-        return all[id] || [];
-    }
-
-    /**
-     * Rebuild what a resumed conversation contained, from agy's transcript.
-     *
-     * The prompts and the tool calls are both in transcript.jsonl. The
-     * assistant's prose is NOT — neither transcript.jsonl nor
-     * transcript_full.jsonl carries it, and the SQLite store keeps its rows in
-     * a WAL, so reading it would mean shipping a SQLite driver the extension
-     * host does not have (node:sqlite is Node 22+, VS Code is on 18/20).
-     *
-     * So this replays what exists and the panel says what is missing. Half a
-     * transcript with a note beats an empty panel that looks broken.
-     */
-    private replayConversation(id: string): void {
-        if (!id) { return; }
-
-        // What the panel rendered itself, answers included.
-        const mine = this.savedTurns(id);
+    private async replayConversation(id: string): Promise<void> {
+        if (!id) return;
+        const mine = this.repository.getSavedTurns(id);
         if (mine.length) {
             this.post({ type: 'replay', id, turns: mine, full: true });
             return;
@@ -401,71 +708,49 @@ export class AgyChatViewProvider implements vscode.WebviewViewProvider {
         const file = path.join(brainDir(), id, '.system_generated', 'logs', 'transcript.jsonl');
         const turns: { role: string; text: string }[] = [];
         let raw = '';
-        try { raw = fs.readFileSync(file, 'utf8'); } catch { return; }
+        try { raw = await fs.readFile(file, 'utf8'); } catch { return; }
 
         for (const line of raw.split(/\r?\n/)) {
             const t = line.trim();
-            if (!t.startsWith('{')) { continue; }
+            if (!t.startsWith('{')) continue;
             let rec: { type?: string; content?: unknown; tool_calls?: unknown };
             try { rec = JSON.parse(t); } catch { continue; }
 
             if (rec.type === 'USER_INPUT' && typeof rec.content === 'string') {
-                // Only the request. The metadata blocks agy appends are its
-                // own bookkeeping, not anything the user typed.
                 const m = /<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/.exec(rec.content);
                 const text = (m ? m[1] : rec.content).replace(/\s+/g, ' ').trim();
-                if (text) { turns.push({ role: 'user', text }); }
+                if (text) turns.push({ role: 'user', text });
             } else if (rec.type === 'PLANNER_RESPONSE' && Array.isArray(rec.tool_calls)) {
                 for (const call of rec.tool_calls as { name?: string }[]) {
-                    if (call && call.name) { turns.push({ role: 'tool', text: String(call.name) }); }
+                    if (call && call.name) turns.push({ role: 'tool', text: String(call.name) });
                 }
             }
-            if (turns.length >= 200) { break; }
+            if (turns.length >= 200) break;
         }
         if (turns.length) {
-            const titles = this.context.globalState.get<Record<string, string>>('antigravity.titles', {});
-            // Panel-started but from a build before it saved replies, vs a
-            // conversation genuinely run in the terminal. Different sentence.
-            const known = Object.prototype.hasOwnProperty.call(titles, id);
+            const known = !!this.repository.getTitle(id);
             this.post({ type: 'replay', id, turns, origin: known ? 'panel' : 'terminal' });
         }
     }
 
-    /**
-     * Past conversations, newest first.
-     *
-     * Read from agy's own store rather than a list we maintain, so sessions
-     * started in the terminal show up here too — and now carry the prompt they
-     * opened with rather than a timestamp.
-     */
-    private listSessions(): void {
-        const titles = this.context.globalState.get<Record<string, string>>('antigravity.titles', {});
-        let entries: { id: string; mtime: number; title: string }[] = [];
-        try {
-            entries = this.conversationFiles()
-                .map((f) => {
-                    const id = path.basename(f).replace(/\.db$/, '');
-                    return { id, mtime: fs.statSync(f).mtimeMs, title: titles[id] || '' };
-                })
-                .sort((a, b) => b.mtime - a.mtime)
-                .slice(0, 30)
-                // Only for the rows actually shown: reading every transcript in
-                // the store to render thirty of them would be wasteful.
-                .map((e) => (e.title ? e : { ...e, title: this.conversationTitle(e.id) }));
-        } catch {
-            entries = [];
+    private async listSessions(requestId?: string): Promise<void> {
+        const files = await this.conversationFilesAsync();
+        const found: { id: string; mtime: number }[] = [];
+        for (const f of files) {
+            try {
+                found.push({ id: path.basename(f).replace(/\.db$/, ''), mtime: (await fs.stat(f)).mtimeMs });
+            } catch {
+                /* skip */
+            }
         }
-        this.post({ type: 'sessions', sessions: entries, current: this.conversationId });
+        // Titles only for the rows shown: each one can mean reading a transcript.
+        const recent = found.sort((a, b) => b.mtime - a.mtime).slice(0, 30);
+        const sessions = await Promise.all(recent.map(async (e) => (
+            { ...e, title: await this.sessionTitle(e.id) || 'Untitled conversation' }
+        )));
+        this.post({ type: 'sessions', sessions, current: this.conversationId, requestId });
     }
 
-    /**
-     * Broadcast the COMPLETE execution state.
-     *
-     * The three setters used to post only the field they changed, and the
-     * webview reads absent fields as falsy — so changing the mode silently
-     * flipped the panel's sandbox indicator to "off" while runs still passed
-     * --sandbox. One helper means the shape can no longer drift per call site.
-     */
     private postModes(open?: unknown): void {
         this.post({
             type: 'modes',
@@ -478,34 +763,25 @@ export class AgyChatViewProvider implements vscode.WebviewViewProvider {
         });
     }
 
-    /** Workspace folders beyond the first — the first is already the cwd. */
     private extraWorkspaceDirs(): string[] {
         const folders = vscode.workspace.workspaceFolders || [];
         return folders.slice(1).map((f) => f.uri.fsPath);
     }
 
-    /**
-     * Skills agy has loaded, read from ~/.agents/skills/<name>/SKILL.md.
-     *
-     * That directory is agy's own — it warns about conflicts there at startup —
-     * so this reports what the CLI will actually use rather than a list this
-     * extension invents.
-     */
-    private listSkills(): void {
+    private async listSkills(requestId?: string): Promise<void> {
         const home = (IS_WIN ? process.env.USERPROFILE : process.env.HOME) || homedir();
         const root = path.join(home, '.agents', 'skills');
         const out: { name: string; description: string }[] = [];
         try {
-            for (const dir of fs.readdirSync(root)) {
+            const dirs = await fs.readdir(root);
+            for (const dir of dirs) {
                 const file = path.join(root, dir, 'SKILL.md');
                 if (!existsSync(file)) continue;
-                const head = fs.readFileSync(file, 'utf8').slice(0, 1500);
+                const head = (await fs.readFile(file, 'utf8')).slice(0, 1500);
                 const nameM = /^name:\s*(.+)$/m.exec(head);
                 let desc = '';
                 const descM = /^description:\s*(.*)$/m.exec(head);
                 if (descM) {
-                    // "description: >" folds onto the following indented lines,
-                    // so a same-line read would come back empty.
                     desc = descM[1].trim();
                     if (!desc || desc === '>' || desc === '|') {
                         const after = head.slice(descM.index + descM[0].length);
@@ -523,71 +799,58 @@ export class AgyChatViewProvider implements vscode.WebviewViewProvider {
                 });
             }
         } catch {
-            /* no skills directory on this machine */
+            /* no skills directory */
         }
-        this.post({ type: 'skills', skills: out });
+        this.post({ type: 'skills', skills: out, requestId });
     }
 
-    /**
-     * MCP servers agy will load, read from ~/.gemini/settings.json.
-     *
-     * agy has no MCP flag; it picks the servers up from that file, so this
-     * reports what the CLI will actually connect to rather than a list this
-     * extension keeps. Management stays in the TUI (/mcp) — this is visibility,
-     * not a second control surface that could disagree with the first.
-     */
-    private listMcp(): void {
+    private async listMcp(requestId?: string): Promise<void> {
         const home = (IS_WIN ? process.env.USERPROFILE : process.env.HOME) || homedir();
-        const file = path.join(home, '.gemini', 'settings.json');
-        const out: { name: string; detail: string }[] = [];
-        try {
-            const cfg = JSON.parse(fs.readFileSync(file, 'utf8'));
-            for (const [name, def] of Object.entries<any>(cfg.mcpServers || {})) {
-                const detail = def?.command
-                    ? String(def.command) + (def.args?.length ? ' ' + def.args.join(' ') : '')
-                    : def?.url || def?.httpUrl || '';
-                out.push({ name, detail: String(detail).slice(0, 70) });
+        const wsFolder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+        const candidates = [
+            path.join(home, '.gemini', 'config', 'mcp_config.json'),
+            wsFolder ? path.join(wsFolder, '.agents', 'mcp_config.json') : '',
+            path.join(home, '.gemini', 'settings.json'),
+        ].filter(Boolean);
+
+        const outMap = new Map<string, string>();
+        for (const file of candidates) {
+            try {
+                if (!existsSync(file)) continue;
+                const cfg = JSON.parse(await fs.readFile(file, 'utf8'));
+                const servers = cfg.mcpServers || (cfg.command || cfg.serverUrl || cfg.url ? { default: cfg } : {});
+                for (const [name, def] of Object.entries<any>(servers)) {
+                    if (outMap.has(name)) continue;
+                    const detail = def?.command
+                        ? String(def.command) + (def.args?.length ? ' ' + def.args.join(' ') : '')
+                        : def?.serverUrl || def?.url || def?.httpUrl || '';
+                    outMap.set(name, String(detail).slice(0, 70));
+                }
+            } catch {
+                /* skip */
             }
-        } catch {
-            /* no settings file, or not readable */
         }
-        this.post({ type: 'mcp', servers: out });
+        const out = Array.from(outMap.entries()).map(([name, detail]) => ({ name, detail }));
+        this.post({ type: 'mcp', servers: out, requestId });
     }
 
-    /**
-     * Local media produced by a turn, rendered inline.
-     *
-     * agy never hands the picture back over the stream, and it is not
-     * consistent about naming it either. Two generate_image turns, both
-     * observed:
-     *
-     *   1. wrote sheep_with_hat_*.jpg AND a sheep_image.md wrapper, and linked
-     *      the .md in the reply as a file:// URL;
-     *   2. wrote sheep_with_hat_*.jpg alone and said only "Here is the image
-     *      of the sheep wearing a hat!" — no path anywhere in the text.
-     *
-     * So text is not a reliable channel. Read what the text points at when it
-     * points at anything, then sweep agy's brain directory for media written
-     * while this turn was running. The sweep is what catches case 2.
-     */
-    private scanMedia(text: string): void {
+    private async scanMedia(text: string): Promise<void> {
         const webview = this.view?.webview;
-        if (!webview) { return; }
+        if (!webview) return;
         const seen = new Set<string>();
         const items: { src: string; name: string; kind: string; path: string }[] = [];
 
-        const consider = (raw: string, depth: number): void => {
-            if (items.length >= 8 || depth > 2) { return; }
-            // Trailing punctuation belongs to the sentence, not the path.
+        const consider = async (raw: string, depth: number): Promise<void> => {
+            if (items.length >= 8 || depth > 2) return;
             let p = String(raw || '').trim().replace(/[)\].,;:!?]+$/, '');
             if (/^file:\/\//i.test(p)) {
                 try { p = vscode.Uri.parse(p).fsPath; } catch { return; }
             }
-            if (!p || !path.isAbsolute(p)) { return; }
+            if (!p || !path.isAbsolute(p)) return;
             p = path.normalize(p);
-            if (seen.has(p)) { return; }
+            if (seen.has(p)) return;
             seen.add(p);
-            if (!existsSync(p)) { return; }
+            if (!existsSync(p)) return;
 
             const kind = IMAGE_EXT.test(p) ? 'image' : VIDEO_EXT.test(p) ? 'video' : '';
             if (kind) {
@@ -599,110 +862,75 @@ export class AgyChatViewProvider implements vscode.WebviewViewProvider {
                 });
                 return;
             }
-            if (!/\.md$/i.test(p)) { return; }
+            if (!/\.md$/i.test(p)) return;
             let body = '';
-            try { body = fs.readFileSync(p, 'utf8'); } catch { return; }
-            // Markdown image refs only: the closing paren delimits the path, so
-            // this survives the spaces in a Windows home directory that a
-            // whitespace-split regex would cut in half.
+            try { body = await fs.readFile(p, 'utf8'); } catch { return; }
             const re = /!\[[^\]]*\]\(([^)]+)\)/g;
             let m: RegExpExecArray | null;
-            while ((m = re.exec(body))) { consider(m[1], depth + 1); }
+            while ((m = re.exec(body))) { await consider(m[1], depth + 1); }
         };
 
-        (text.match(/file:\/\/\/\S+/gi) || []).forEach((u) => consider(u, 0));
-        // Bare paths, both separators: agy prints C:/... in markdown and C:\...
-        // in prose. Anchor on the extension rather than on whitespace, because
-        // "C:\Users\Jacob The God\..." has spaces in it and a \S+ run stops at
-        // the first one. Drop file:// URLs first or the drive-letter class
-        // matches the "e:" inside "file://".
+        for (const u of (text.match(/file:\/\/\/\S+/gi) || [])) { await consider(u, 0); }
         const bare = text.replace(/file:\/\/\/\S+/gi, ' ');
         const re = /[A-Za-z]:[\\/][^"'<>()\n]*?\.(?:png|jpe?g|gif|webp|bmp|svg|mp4|webm|mov|m4v|md)(?=[\s"'<>)\]]|$)/gi;
-        (bare.match(re) || []).forEach((u) => consider(u, 0));
+        for (const u of (bare.match(re) || [])) { await consider(u, 0); }
 
-        // Then whatever the turn wrote to disk but never mentioned. Ordered
-        // newest first so the picture just made leads, and bounded by the turn
-        // start so an image from an earlier conversation cannot reappear under
-        // an unrelated answer.
-        this.freshMedia().forEach((p) => consider(p, 0));
+        for (const p of await this.freshMediaAsync()) { await consider(p, 0); }
 
-        if (items.length) { this.post({ type: 'media', items }); }
+        if (items.length) this.post({ type: 'media', items });
     }
 
-    /**
-     * Media written under agy's brain directory since this turn started.
-     *
-     * Cheap on purpose: two levels deep, extension-filtered before any stat,
-     * and capped. The brain holds one directory per conversation, each with a
-     * handful of files, so this is a few dozen stats at worst.
-     */
-    private freshMedia(): string[] {
+    private async freshMediaAsync(): Promise<string[]> {
         const since = this.runStartedAt;
-        if (!since) { return []; }
+        if (!since) return [];
         const root = brainDir();
         const found: { p: string; t: number }[] = [];
 
-        const sweep = (dir: string, depth: number): void => {
-            if (depth > 2 || found.length >= 40) { return; }
-            let entries: fs.Dirent[] = [];
-            try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+        const sweep = async (dir: string, depth: number): Promise<void> => {
+            if (depth > 2 || found.length >= 40) return;
+            let entries: vscode.FileType | any[] = [];
+            try { entries = await fs.readdir(dir, { withFileTypes: true }); } catch { return; }
             for (const e of entries) {
                 const full = path.join(dir, e.name);
                 if (e.isDirectory()) {
-                    // .system_generated holds transcripts, never media.
-                    if (e.name === '.system_generated') { continue; }
-                    sweep(full, depth + 1);
+                    if (e.name === '.system_generated') continue;
+                    await sweep(full, depth + 1);
                     continue;
                 }
-                if (!IMAGE_EXT.test(e.name) && !VIDEO_EXT.test(e.name)) { continue; }
+                if (!IMAGE_EXT.test(e.name) && !VIDEO_EXT.test(e.name)) continue;
                 try {
-                    const st = fs.statSync(full);
-                    // A second of slack: the file is written before the result
-                    // event, but clocks and buffering make an exact compare
-                    // brittle at the boundary.
-                    if (st.mtimeMs >= since - 1000) { found.push({ p: full, t: st.mtimeMs }); }
-                } catch { /* vanished mid-sweep */ }
+                    const st = await fs.stat(full);
+                    if (st.mtimeMs >= since - 1000) found.push({ p: full, t: st.mtimeMs });
+                } catch { /* vanished */ }
             }
         };
 
-        sweep(root, 0);
+        await sweep(root, 0);
         return found.sort((a, b) => b.t - a.t).map((f) => f.p).slice(0, 8);
     }
 
-    /**
-     * One directory of the workspace, for the + menu's browser.
-     *
-     * findFiles answers "what matches this name"; this answers "what is in
-     * here", which is what someone reaching for + is asking. Directories sort
-     * first so descending is one click, not a hunt.
-     */
-    private async browseDir(rel: string): Promise<void> {
+    private async browseDir(rel: string, requestId?: string): Promise<void> {
         const folders = vscode.workspace.workspaceFolders || [];
-        if (!folders.length) { this.post({ type: 'tree', dir: '', entries: [] }); return; }
+        if (!folders.length) { this.post({ type: 'tree', dir: '', entries: [], requestId }); return; }
         const clean = String(rel || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
-        // Never climb out of the workspace, whatever the webview asks for.
-        if (clean.split('/').includes('..')) { this.post({ type: 'tree', dir: '', entries: [] }); return; }
+        if (clean.split('/').includes('..')) { this.post({ type: 'tree', dir: '', entries: [], requestId }); return; }
 
-        // Multi-root: the top level lists the folders themselves. Browsing only
-        // folders[0] meant three of four open folders were unreachable from +,
-        // even though --add-dir already puts them all in agy's scope.
         if (!clean && folders.length > 1) {
             this.post({
                 type: 'tree',
                 dir: '',
                 entries: folders.map((f) => ({ name: f.name, dir: true, rel: f.name })),
+                requestId,
             });
             return;
         }
 
-        // Paths are rooted at a folder NAME once there is more than one, so the
-        // first segment selects which root rather than being a child of one.
         let root = folders[0].uri;
         let rest = clean;
         if (folders.length > 1) {
             const [head, ...tail] = clean.split('/');
             const match = folders.find((f) => f.name === head);
-            if (!match) { this.post({ type: 'tree', dir: '', entries: [] }); return; }
+            if (!match) { this.post({ type: 'tree', dir: '', entries: [], requestId }); return; }
             root = match.uri;
             rest = tail.join('/');
         }
@@ -719,43 +947,26 @@ export class AgyChatViewProvider implements vscode.WebviewViewProvider {
             }))
             .sort((a, b) => (a.dir === b.dir ? a.name.localeCompare(b.name) : a.dir ? -1 : 1))
             .slice(0, 300);
-        this.post({ type: 'tree', dir: clean, entries });
+        this.post({ type: 'tree', dir: clean, entries, requestId });
     }
 
-    /**
-     * Put real counts on the rows that describe collections.
-     *
-     * "Custom skills agy has loaded" does not say whether you have any. The
-     * numbers come from the same places the commands themselves read, so a row
-     * saying "2 skills" cannot disagree with what opening it shows.
-     */
     private annotate<T extends { name: string; description: string }>(rows: T[]): T[] {
         const home = (IS_WIN ? process.env.USERPROFILE : process.env.HOME) || homedir();
-        const count = (fn: () => number): number => {
-            try { return fn(); } catch { return 0; }
-        };
-        const skills = count(() =>
-            fs.readdirSync(path.join(home, '.agents', 'skills'))
-                .filter((d) => existsSync(path.join(home, '.agents', 'skills', d, 'SKILL.md')))
-                .length);
-        const servers = count(() => {
-            const cfg = JSON.parse(fs.readFileSync(path.join(home, '.gemini', 'settings.json'), 'utf8'));
-            return Object.keys(cfg.mcpServers || {}).length;
-        });
+        const skills = existsSync(path.join(home, '.agents', 'skills')) ? 1 : 0;
+        const servers = existsSync(path.join(home, '.gemini', 'config', 'mcp_config.json')) ? 1 : 0;
         const plural = (n: number, one: string) => n + ' ' + one + (n === 1 ? '' : 's');
         return rows.map((r) => {
             if (r.name === '/skills') {
-                return { ...r, description: skills ? plural(skills, 'skill') : 'none installed' };
+                return { ...r, description: skills ? plural(skills, 'skill') : 'installed skills' };
             }
             if (r.name === '/mcp') {
-                return { ...r, description: servers ? plural(servers, 'server') : 'none configured' };
+                return { ...r, description: servers ? plural(servers, 'server') : 'configured MCP' };
             }
             return r;
         });
     }
 
-    /** Workspace files for @-mentions, so context can be added by name. */
-    private async findFiles(query: string): Promise<void> {
+    private async findFiles(query: string, requestId?: string): Promise<void> {
         const q = query.replace(/^@/, '').trim();
         try {
             const uris = await vscode.workspace.findFiles(
@@ -769,228 +980,258 @@ export class AgyChatViewProvider implements vscode.WebviewViewProvider {
                     rel: vscode.workspace.asRelativePath(u, false),
                     name: path.basename(u.fsPath),
                 })),
+                requestId,
             });
         } catch {
-            this.post({ type: 'files', files: [] });
+            this.post({ type: 'files', files: [], requestId });
         }
     }
 
-    /** `agy agents` — the CLI's own list, empty until the user defines some. */
-    private listAgents(): void {
+    private listAgents(requestId?: string): void {
         const cli = this.resolveAgy();
         if (!cli) {
-            this.post({ type: 'agents', agents: [] });
+            this.post({ type: 'agents', agents: [], requestId });
             return;
         }
         let child: ChildProcess;
+        let settled = false;
         try {
             child = spawn(cli, ['agents'], { shell: false, stdio: ['ignore', 'pipe', 'pipe'], env: process.env });
         } catch {
-            this.post({ type: 'agents', agents: [] });
+            this.post({ type: 'agents', agents: [], requestId });
             return;
         }
+        const timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            try { child.kill(); } catch { /* already gone */ }
+            this.post({ type: 'agents', agents: [], requestId });
+        }, 10000);
         let out = '';
         child.stdout?.on('data', (b) => { out += b.toString('utf8'); });
-        child.on('error', () => this.post({ type: 'agents', agents: [] }));
+        child.on('error', () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            this.post({ type: 'agents', agents: [], requestId });
+        });
         child.on('close', () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
             const agents = out
                 .split(/\r?\n/)
                 .map((l) => l.trim())
                 .filter((l) => l && !/^available agents/i.test(l));
-            this.post({ type: 'agents', agents });
+            this.post({ type: 'agents', agents, requestId });
         });
     }
 
-    private conversationFiles(): string[] {
+    private async conversationFilesAsync(): Promise<string[]> {
         const dir = conversationsDir();
         try {
-            return fs.readdirSync(dir)
-                .filter((f) => f.endsWith('.db'))
-                .map((f) => path.join(dir, f));
+            const entries = await fs.readdir(dir);
+            return entries.filter((f) => f.endsWith('.db')).map((f) => path.join(dir, f));
         } catch {
             return [];
         }
     }
 
-    /**
-     * Remember the opening prompt as a conversation's title.
-     *
-     * Scraping the SQLite blobs was tried and abandoned: agy's system prompt
-     * dominates the printable bytes, so every conversation extracted the SAME
-     * sentence — a label that looks like data while distinguishing nothing,
-     * which is worse than showing the id. Instead, when a fresh turn creates a
-     * new .db, that file is the conversation agy just made, so its name is the
-     * id and the prompt we sent is the honest title. Conversations started in
-     * the terminal keep a timestamp, because we genuinely do not know them.
-     */
-    private captureTitle(before: Set<string>, prompt: string, epoch: number): void {
-        // The user reset the session while this run was closing — its id is no
-        // longer the conversation they are looking at.
-        if (epoch !== this.epoch) return;
-        // The stream is the primary source now (adoptConversation). This only
-        // runs when no id came through it, so it must not overwrite one.
-        if (this.conversationId) return;
-        const fresh = this.conversationFiles().filter((f) => !before.has(f));
-        if (fresh.length !== 1) return; // ambiguous — better no title than a wrong one
+    private async captureTitle(run: ActiveRun, before: Set<string>, prompt: string, epoch: number): Promise<void> {
+        // Called once the run is finalised, so isActive() is always false here.
+        // What matters is that no newer run or reset has taken over.
+        const stillOurs = () => epoch === this.epoch && !this.conversationId &&
+            (!this.activeRun || this.activeRun === run);
+        if (!stillOurs()) return;
+        const fresh = (await this.conversationFilesAsync()).filter((f) => !before.has(f));
+        if (fresh.length !== 1 || !stillOurs()) return;
         const id = path.basename(fresh[0]).replace(/\.db$/, '');
-        const titles = { ...this.context.globalState.get<Record<string, string>>('antigravity.titles', {}) };
-        titles[id] = prompt.replace(/\s+/g, ' ').trim().slice(0, 60);
-        this.context.globalState.update('antigravity.titles', titles);
-        this.conversationId = id; // later turns resume this exact conversation
-        // The id exists now, so the turns buffered during this run have a home.
-        this.flushTurns();
+        this.conversationId = id;
+        this.started = true;
+        this.flushTurns(run);
+        await this.repository.setTitle(id, prompt.replace(/\s+/g, ' ').trim().slice(0, 60));
     }
 
     resolveWebviewView(view: vscode.WebviewView): void {
         this.view = view;
-        // The conversation survives a tab switch because the provider is
-        // registered with retainContextWhenHidden (see extension.ts). Retention
-        // is a registration option, not a webview.options one, so it is set
-        // there rather than here.
         view.webview.options = {
             enableScripts: true,
             localResourceRoots: [
                 vscode.Uri.joinPath(this.context.extensionUri, 'media'),
-                // Pasted images live here; without this root the thumbnails
-                // would silently fail to load.
                 this.context.globalStorageUri,
-                // agy writes generated images and their .md artifact wrappers
-                // under its own brain directory, which is outside both of the
-                // roots above — without it every generated picture is a dead
-                // link the user has to open by hand.
                 vscode.Uri.file(brainDir()),
+                vscode.Uri.file(homedir()),
                 ...(vscode.workspace.workspaceFolders || []).map((f) => f.uri),
             ],
         };
         view.webview.html = this.html(view.webview);
         view.webview.onDidReceiveMessage((msg) => this.onMessage(msg));
-        view.onDidDispose(() => this.kill());
+        view.onDidDispose(() => { this.killActiveRun(); });
     }
 
-    private onMessage(msg: any): void {
+    private async onMessage(msg: any): Promise<void> {
         if (!msg) return;
+        const reqId = msg.requestId ? String(msg.requestId) : undefined;
+
         switch (msg.type) {
             case 'ready':
-                // Tell the panel which build it is. Three rounds of "is this
-                // shipped?" were actually stale webviews, and a version you can
-                // read settles that without inspecting the extensions folder.
                 {
                     const pkg = this.context.extension?.packageJSON || {};
                     this.post({
                         type: 'version',
                         version: pkg.version || '',
-                        // Whoever the manifest credits — no second copy of the
-                        // name to drift out of sync with package.json.
                         author: pkg.author?.name || pkg.publisher || '',
                     });
                 }
+                this.post({
+                    type: 'slashCatalog',
+                    commands: this.annotate(filterSlashCommands('/')),
+                });
                 this.probe();
-                // Tool access is on unless it was turned off. Say so once,
-                // because "it can read my files" is the user's call to revisit,
-                // not a detail to discover from behaviour.
                 if (!this.toolsChosen) {
                     this.post({
                         type: 'toolsNotice',
                         text: 'Tool access is on, so agy can read files and run commands in ' +
-                            'this workspace without asking each time. Turn it off in ' +
-                            '/effort if you would rather it could not.',
+                            'this workspace without asking each time. Turn it off in the ' +
+                            '/ menu if you would rather it could not.',
                     });
                     this.context.globalState.update('antigravity.toolsChosen', true);
                 }
                 break;
             case 'connect':
-                // Reconnect cancels whatever is in flight: the button exists to
-                // recover from a stuck turn, so leaving the old process running
-                // would defeat the point.
-                if (msg.type === 'connect') this.kill();
+                if (msg.type === 'connect') await this.killActiveRun();
                 this.probe();
                 break;
             case 'send':
-                this.run(String(msg.text || ''));
+                await this.run(String(msg.text || ''), {
+                    display: msg.display ? String(msg.display) : undefined,
+                });
+                break;
+            case 'compact':
+                await this.compact(String(msg.instructions || ''));
+                break;
+            case 'init':
+                await this.run(INIT_PROMPT, { display: '/init' });
+                break;
+            case 'review':
+                await this.run(REVIEW_PROMPT + (msg.extra ? '\n\nFocus: ' + String(msg.extra) : ''), {
+                    display: '/review' + (msg.extra ? ' ' + String(msg.extra) : ''),
+                });
+                break;
+            case 'exportConversation':
+                await this.exportConversation(String(msg.markdown || ''));
+                break;
+            case 'renameConversation':
+                await this.renameConversation();
+                break;
+            case 'openSettings':
+                await vscode.commands.executeCommand('workbench.action.openSettings', 'antigravity');
+                break;
+            case 'openMemory':
+                await this.openMemory();
+                break;
+            case 'changelog':
+                this.changelog();
                 break;
             case 'stop':
-                this.kill();
+                await this.killActiveRun();
                 this.post({ type: 'done', stopped: true });
                 break;
             case 'listModels':
-                this.listModels(!!msg.open);
+                this.listModels(!!msg.open, reqId);
                 break;
             case 'listSlash': {
                 const q = String(msg.query || '');
                 const bare = q.trim() === '' || q.trim() === '/';
-                // The menu scrolls, so the full catalog is browsable when it is
-                // opened cold. Truncating to twelve while typing keeps a search
-                // tight; truncating the browse view just hid commands.
                 const all = filterSlashCommands(q);
                 this.post({
                     type: 'slash',
+                    query: q,
                     commands: this.annotate(bare ? all : all.slice(0, 12)),
+                    requestId: reqId,
                 });
                 break;
             }
-            case 'setModel':
-                this.context.globalState.update('antigravity.model', String(msg.model || ''));
-                this.post({ type: 'models', models: msg.models || [], current: String(msg.model || '') });
+            case 'setModel': {
+                const model = String(msg.model || '').trim();
+                await this.context.globalState.update('antigravity.model', model);
+                if (modelEncodesEffort(model)) {
+                    // The model id carries the effort; back on Default, start over.
+                    await this.context.globalState.update('antigravity.effort', undefined);
+                }
+                // No `models` field: the panel already holds the list it just
+                // picked from, and echoing it back would drop the labels.
+                this.post({ type: 'models', current: model, availability: this.availabilityService.getAvailabilityRecord() });
+                this.postModes();
+                break;
+            }
+            case 'refreshModelAvailability':
+                this.listModels(false, reqId);
+                break;
+            case 'readQuota':
+                this.readQuota();
                 break;
             case 'listModes':
                 this.postModes(msg.open);
                 break;
             case 'setMode':
-                this.context.globalState.update('antigravity.mode', String(msg.mode ?? ''));
+                await this.context.globalState.update('antigravity.mode', validateMode(String(msg.mode ?? '')));
                 this.postModes();
                 break;
             case 'setTools':
-                this.context.globalState.update('antigravity.tools', !!msg.on);
-                this.context.globalState.update('antigravity.toolsChosen', true);
+                await this.context.globalState.update('antigravity.tools', !!msg.on);
+                await this.context.globalState.update('antigravity.toolsChosen', true);
                 this.postModes();
                 break;
             case 'setSandbox':
-                this.context.globalState.update('antigravity.sandbox', !!msg.on);
+                await this.context.globalState.update('antigravity.sandbox', !!msg.on);
                 this.postModes();
                 break;
             case 'setEffort':
-                this.context.globalState.update('antigravity.effort', String(msg.effort ?? ''));
+                await this.context.globalState.update('antigravity.effort', validateEffort(String(msg.effort ?? '')));
                 this.postModes();
                 break;
             case 'listMcp':
-                this.listMcp();
+                await this.listMcp(reqId);
                 break;
             case 'browse':
-                this.browseDir(String(msg.path || ''));
+                await this.browseDir(String(msg.path || ''), reqId);
                 break;
             case 'findFiles':
-                this.findFiles(String(msg.query || ''));
+                await this.findFiles(String(msg.query || ''), reqId);
                 break;
             case 'listSkills':
-                this.listSkills();
+                await this.listSkills(reqId);
                 break;
             case 'listAgents':
-                this.listAgents();
+                this.listAgents(reqId);
                 break;
             case 'listFolders':
                 this.post({
                     type: 'folders',
                     folders: (vscode.workspace.workspaceFolders || []).map((f) => f.uri.fsPath),
+                    requestId: reqId,
                 });
                 break;
             case 'listSessions':
-                this.listSessions();
+                await this.listSessions(reqId);
                 break;
-            case 'resumeSession':
-                this.resetTo(String(msg.id || ''));
-                // Show what the conversation contained. Picking one out of
-                // History used to leave the panel on its empty state, which
-                // read as "nothing happened" rather than "resumed".
-                this.replayConversation(this.conversationId);
+            case 'resumeSession': {
+                const id = validateSessionId(String(msg.id || ''));
+                if (id) {
+                    await this.resetTo(id);
+                    await this.replayConversation(this.conversationId);
+                }
                 break;
+            }
             case 'newSession':
-                this.resetTo('');
+                await this.resetTo('');
                 break;
             case 'attach':
-                this.attach();
+                await this.attach();
                 break;
             case 'pasteImage':
-                this.savePastedImage(String(msg.data || ''), String(msg.ext || 'png'));
+                await this.savePastedImage(String(msg.data || ''), String(msg.ext || 'png'));
                 break;
             case 'openRepo': {
                 const url = String(this.context.extension?.packageJSON?.repository?.url || '')
@@ -1001,36 +1242,21 @@ export class AgyChatViewProvider implements vscode.WebviewViewProvider {
                 }
                 break;
             }
-            case 'installAgy': {
-                const term = vscode.window.createTerminal('Install Antigravity CLI');
-                term.show();
-                // The exact command Google's docs give per platform. PowerShell
-                // on Windows; the shell installer elsewhere.
-                const cmd = IS_WIN
-                    ? 'irm https://antigravity.google/cli/install.ps1 | iex'
-                    : 'curl -fsSL https://antigravity.google/cli/install.sh | bash';
-                term.sendText(cmd, true);
-                this.post({
-                    type: 'installing',
-                    text: 'Running the official installer in a terminal. When it finishes, ' +
-                        'reload the window (or press Reconnect) and agy will be found.',
-                });
+            case 'installAgy':
+                this.openInstallerTerminal();
                 break;
-            }
+            case 'locateAgy':
+                await this.locateAgy();
+                break;
             case 'openPermissions':
-                this.openPermissions();
+                await this.openPermissions();
+                break;
+            case 'openFile':
+                await this.openFileLink(String(msg.path || ''));
                 break;
         }
     }
 
-    /**
-     * Attach files (images included) by reference.
-     *
-     * agy reads attachments itself via `@path`; the bytes are never inlined
-     * into the prompt. That keeps large images out of the argv and lets agy
-     * decide how to handle each type — but it does mean the read goes through
-     * agy's tool permissions, which is what the auto-deny hint is about.
-     */
     private async attach(): Promise<void> {
         const picked = await vscode.window.showOpenDialog({
             canSelectMany: true,
@@ -1043,22 +1269,11 @@ export class AgyChatViewProvider implements vscode.WebviewViewProvider {
         if (!picked || !picked.length) return;
         const refs = picked.map((u) => {
             const rel = vscode.workspace.asRelativePath(u, false);
-            // Relative when inside the workspace (shorter and agy resolves it
-            // against cwd); absolute otherwise, or agy would not find it.
             return '@' + (rel !== u.fsPath ? rel : u.fsPath);
         });
         this.post({ type: 'attached', refs });
     }
 
-    /**
-     * Write a pasted image to disk and hand back a path agy can read.
-     *
-     * The clipboard gives bytes, but agy takes a `@path` — so the bytes have to
-     * land somewhere first. They go to the extension's own storage directory,
-     * not the workspace, because a screenshot pasted into a chat is not
-     * something the user asked to add to their repo (and would show up in git
-     * status if it were).
-     */
     private async savePastedImage(dataUrl: string, ext: string): Promise<void> {
         const m = /^data:image\/([a-z+]+);base64,(.+)$/i.exec(dataUrl);
         if (!m) {
@@ -1066,18 +1281,23 @@ export class AgyChatViewProvider implements vscode.WebviewViewProvider {
             return;
         }
         try {
-            const dir = path.join(this.context.globalStorageUri.fsPath, 'pasted');
-            fs.mkdirSync(dir, { recursive: true });
             const safeExt = /^[a-z]{2,5}$/i.test(ext) ? ext.toLowerCase() : 'png';
-            // Counter, not a timestamp: Date.now() collides when two images are
-            // pasted inside the same millisecond, which a multi-image paste does.
+            if (safeExt === 'svg') {
+                this.post({ type: 'pasteFailed', reason: 'SVG images are not supported for paste attachments.' });
+                return;
+            }
+            const buf = Buffer.from(m[2], 'base64');
+            if (buf.length > 10 * 1024 * 1024) {
+                this.post({ type: 'pasteFailed', reason: 'Pasted image exceeds 10MB limit.' });
+                return;
+            }
+            const dir = path.join(this.context.globalStorageUri.fsPath, 'pasted');
+            await fs.mkdir(dir, { recursive: true });
             const file = path.join(dir, `paste-${Date.now()}-${this.pasteSeq++}.${safeExt}`);
-            fs.writeFileSync(file, Buffer.from(m[2], 'base64'));
+            await fs.writeFile(file, buf);
             this.post({
                 type: 'pasted',
                 path: file,
-                // The webview cannot read arbitrary disk paths under its CSP, so
-                // send back a webview-safe URI for the thumbnail.
                 src: this.view?.webview.asWebviewUri(vscode.Uri.file(file))?.toString() || '',
                 name: path.basename(file),
             });
@@ -1086,16 +1306,13 @@ export class AgyChatViewProvider implements vscode.WebviewViewProvider {
         }
     }
 
-    /** Open agy's settings.json so the user can add the allow-rule themselves.
-     *  Deliberately not written for them: the remedy agy suggests grants
-     *  command execution, which is not a choice to make on someone's behalf. */
     private async openPermissions(): Promise<void> {
         const home = (IS_WIN ? process.env.USERPROFILE : process.env.HOME) || homedir();
         const file = path.join(home, '.gemini', 'antigravity-cli', 'settings.json');
         try {
             if (!existsSync(file)) {
-                fs.mkdirSync(path.dirname(file), { recursive: true });
-                fs.writeFileSync(file, '{\n}\n', 'utf8');
+                await fs.mkdir(path.dirname(file), { recursive: true });
+                await fs.writeFile(file, '{\n}\n', 'utf8');
             }
             const doc = await vscode.workspace.openTextDocument(file);
             await vscode.window.showTextDocument(doc);
@@ -1108,13 +1325,45 @@ export class AgyChatViewProvider implements vscode.WebviewViewProvider {
         }
     }
 
-    /**
-     * Check the CLI is reachable and report its version.
-     *
-     * `agy --version` answers in ~400ms even when a prompt in the same repo
-     * takes 20s+, so this is a cheap, honest connection check — it proves the
-     * binary runs, without claiming anything about model latency.
-     */
+    private async openFileLink(rawPath: string): Promise<void> {
+        let p = String(rawPath || '').trim();
+        let line = 0;
+
+        const lineM = /(?:#L?|:)(\d+)(?:-L?(\d+))?$/i.exec(p);
+        if (lineM) {
+            line = parseInt(lineM[1], 10) - 1;
+            p = p.slice(0, lineM.index);
+        }
+
+        if (/^file:\/\//i.test(p)) {
+            try { p = vscode.Uri.parse(p).fsPath; } catch { /* not a URI; leave it */ }
+        }
+
+        if (p && !path.isAbsolute(p)) {
+            const hit = (vscode.workspace.workspaceFolders || [])
+                .map((f) => path.join(f.uri.fsPath, p))
+                .find((abs) => existsSync(abs));
+            if (hit) p = hit;
+        }
+        if (!p || !existsSync(p)) return;
+
+        try {
+            if ((await fs.stat(p)).isDirectory()) {
+                await vscode.commands.executeCommand('revealInExplorer', vscode.Uri.file(p));
+                return;
+            }
+            const doc = await vscode.workspace.openTextDocument(p);
+            const editor = await vscode.window.showTextDocument(doc, { preview: true });
+            if (line > 0 && line < doc.lineCount) {
+                const pos = new vscode.Position(line, 0);
+                editor.selection = new vscode.Selection(pos, pos);
+                editor.revealRange(new vscode.Range(pos, pos), vscode.TextEditorRevealType.InCenter);
+            }
+        } catch {
+            /* best effort */
+        }
+    }
+
     private probe(): void {
         const cli = this.resolveAgy();
         if (!cli) {
@@ -1163,6 +1412,8 @@ export class AgyChatViewProvider implements vscode.WebviewViewProvider {
                 const version = (out.match(/\d+\.\d+\.\d+/) || [])[0] || out.trim().split('\n')[0];
                 if (code === 0 && version) {
                     finish({ type: 'status', connected: true, version, path: cli });
+                    this.canReadQuota = supportsUsage(version);
+                    this.readQuota();
                 } else {
                     finish({
                         type: 'status',
@@ -1176,17 +1427,40 @@ export class AgyChatViewProvider implements vscode.WebviewViewProvider {
         }
     }
 
-    /**
-     * Translate one stream-json event into something the panel can draw.
-     *
-     * Only steps that mean something to a reader are forwarded. `checkpoint`
-     * and `unknown` steps are agy's own bookkeeping — showing them would be
-     * noise dressed as progress.
-     */
-    private onEvent(ev: any): void {
+    /** Ask agy what is left of the quota. Starts no conversation and costs none. */
+    private readQuota(): void {
+        const cli = this.resolveAgy();
+        if (!cli || !this.canReadQuota || this.quotaChild) return;
+        let child: ChildProcess;
+        try {
+            child = spawn(cli, ['usage', '--json'], { shell: false, stdio: ['ignore', 'pipe', 'ignore'], env: process.env });
+        } catch {
+            return;
+        }
+        this.quotaChild = child;
+        const timer = setTimeout(() => {
+            try { child.kill(); } catch { /* already gone */ }
+        }, 15000);
+        const chunks: Buffer[] = [];
+        child.stdout?.on('data', (b) => { chunks.push(b); });
+        const finish = () => {
+            if (this.quotaChild !== child) return;
+            this.quotaChild = undefined;
+            clearTimeout(timer);
+            // No groups means signed out or offline: say "unknown" rather than
+            // leave an old number on screen.
+            this.post({ type: 'quota', groups: parseQuota(Buffer.concat(chunks).toString('utf8')) || [] });
+        };
+        child.on('error', finish);
+        child.on('close', finish);
+    }
+
+    private onEvent(run: ActiveRun, ev: any): void {
+        if (!this.isActive(run)) return;
+
         const cid = ev.init?.conversation_id || ev.step_update?.conversation_id ||
             ev.result?.conversation_id;
-        if (cid) { this.adoptConversation(String(cid)); }
+        if (cid) { this.adoptConversation(run, String(cid)); }
 
         if (ev.event === 'init') {
             this.post({
@@ -1198,13 +1472,9 @@ export class AgyChatViewProvider implements vscode.WebviewViewProvider {
         }
 
         if (ev.event === 'step_update') {
-            // Remember that a tool was refused. agy does not fail the turn over
-            // it — the model just works around the missing tool and answers
-            // anyway, which is how "list_dir failed" turned into a request for
-            // paths the user had already given.
             if (ev.step_update?.step_type === 'tool' &&
                 String(ev.step_update?.state).toUpperCase() === 'ERROR') {
-                this.toolDenied = true;
+                run.toolDenied = true;
             }
             const s = ev.step_update || {};
             if (s.step_type === 'tool') {
@@ -1212,12 +1482,10 @@ export class AgyChatViewProvider implements vscode.WebviewViewProvider {
                     type: 'tool',
                     index: s.step_index,
                     name: s.tool_name || 'tool',
-                    state: s.state,                       // ACTIVE | DONE | ERROR
+                    state: s.state,
                     seconds: s.duration_seconds,
                 });
             } else if (s.text_delta) {
-                // The prose arrives here, so streaming survives the switch to
-                // structured output rather than being traded away for it.
                 this.post({ type: 'chunk', text: s.text_delta });
             }
             if (s.usage) this.post({ type: 'usage', usage: s.usage });
@@ -1228,39 +1496,63 @@ export class AgyChatViewProvider implements vscode.WebviewViewProvider {
             const r = ev.result || {};
             if (r.usage) this.post({ type: 'usage', usage: r.usage, final: true });
 
-            // agy reports its OWN errors here with status ERROR and an error
-            // string — invalid model, invalid effort, and the like. Without
-            // this the panel showed a blank answer or a bare "exited with code
-            // 1" and the real reason ("model ... is not recognized") was lost.
             if (String(r.status).toUpperCase() === 'ERROR' && r.error) {
                 const err = String(r.error);
-                // Self-heal a stored model agy no longer accepts (a slug from an
-                // older build, e.g. "opus-4-6-thinking" without its claude-
-                // prefix). Clearing it falls back to agy's default next turn.
-                if (/model .* is not recognized|invalid model/i.test(err) && this.model) {
-                    // Repair, don't just discard. The bad value is almost always
-                    // a real model with its vendor prefix dropped by an old build
-                    // ("opus-4-6-thinking" for "claude-opus-4-6-thinking"). Match
-                    // it against the live list and migrate to the full id, so the
-                    // user keeps the model they chose instead of dropping to
-                    // Default. Only if nothing matches do we reset.
-                    this.repairModel(this.model);
+                if (isQuotaOrRateLimitError(err)) {
+                    const modelId = this.model || 'default';
+                    const classified = classifyQuotaError(err, modelId);
+                    this.availabilityService.setAvailability(modelId, classified);
+                    this.post({
+                        type: 'modelQuotaExhausted',
+                        model: modelId,
+                        availability: classified,
+                    });
+                    // Availability only. Sending `models: []` here emptied the
+                    // very menu the quota banner tells you to pick from.
+                    this.post({
+                        type: 'models',
+                        current: this.model,
+                        availability: this.availabilityService.getAvailabilityRecord(),
+                    });
+                    this.post({ type: 'error', text: err.split(/\r?\n/)[0] });
+                    run.reportedError = true;
+                    return;
+                }
+                // Before the effort check: agy quotes both flags in this error
+                // ('invalid model selection (--model "x" --effort "")'), so a
+                // retired model looked like a bad effort and was never reset.
+                if (/is not recognized|unknown model/i.test(err) && this.model) {
+                    this.repairModel(this.model, err);
+                } else if (/--effort|effort is not supported|conflicts with --effort/i.test(err)) {
+                    // Retry only if an effort was set: clearing it is the only thing
+                    // that changes, so without one the retry would fail forever.
+                    const hadEffort = !!this.effort;
+                    const chosen = !!this.context.globalState.get<string>('antigravity.effort');
+                    this.context.globalState.update('antigravity.effort', '');
+                    this.postModes();
+                    if (hadEffort && run.prompt) {
+                        // Our own default not fitting the model is not the user's error.
+                        if (chosen) this.post({ type: 'error', text: err.split(/\r?\n/)[0] + ' (Retrying without --effort...)' });
+                        this.run(run.input, run.opts);
+                        return;
+                    }
+                    this.post({ type: 'error', text: err.split(/\r?\n/)[0] + ' (Effort reset to Default).' });
+                } else if (/not available/i.test(err) && this.model) {
+                    this.repairModel(this.model, err);
                 } else {
-                    // Keep only the first line; agy appends the full model list.
                     this.post({ type: 'error', text: err.split(/\r?\n/)[0] });
                 }
-                this.reportedError = true;
+                run.reportedError = true;
                 return;
             }
 
-            // The full answer is repeated here. It is only used when no
-            // text_delta arrived, so a normal turn is not rendered twice.
             const answer = String(r.response || '');
             this.post({ type: 'resultText', text: answer, status: r.status });
-            this.saveTurn('assistant', answer);
-            // Say so. A turn where the tools were refused still reads as a
-            // normal answer, and the user is left believing agy looked.
-            if (this.toolDenied && !this.tools) {
+            run.assistantText = answer;
+            run.pendingTurns.push({ role: 'assistant', text: answer });
+            this.flushTurns(run);
+
+            if (run.toolDenied && !this.tools) {
                 this.post({
                     type: 'toolsDenied',
                     text: 'A tool was denied. Tool access is off, and agy cannot ask ' +
@@ -1268,30 +1560,23 @@ export class AgyChatViewProvider implements vscode.WebviewViewProvider {
                         'commands failed for this turn.',
                 });
             }
-            // Scan the finished answer, not the deltas: a path can straddle two
-            // chunks, and half a filename resolves to nothing.
             this.scanMedia(answer);
         }
     }
 
-    /** Spawn one `agy -p` and stream its stdout into the active bubble. */
-    private run(prompt: string): void {
+    private async run(prompt: string, opts: RunOptions = {}): Promise<void> {
         const text = prompt.trim();
         if (!text) return;
-        this.kill(); // one turn at a time; a new send cancels an in-flight one
+        await this.killActiveRun();
         this.runStartedAt = Date.now();
-        this.toolDenied = false;
-        this.reportedError = false;
-        this.pendingPrompt = text;
-        this.saveTurn('user', text);
 
         const cli = this.resolveAgy();
         if (!cli) {
             this.post({
                 type: 'error',
                 text:
-                    "Couldn't find the Antigravity CLI (agy). Set " +
-                    "antigravity.command to its full path, or run `agy install`.",
+                    "Couldn't find the Antigravity CLI (agy). " +
+                    "Install it using the button below, or select the existing executable.",
             });
             this.post({ type: 'done' });
             return;
@@ -1300,20 +1585,6 @@ export class AgyChatViewProvider implements vscode.WebviewViewProvider {
         const cwd = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || homedir();
         this.post({ type: 'start' });
 
-        // shell selection is load-bearing on Windows, and getting it wrong makes
-        // the panel silently do nothing:
-        //   - an absolute path ("...\Jacob The God\...\agy.exe") through a shell
-        //     splits on the space and dies with "'C:\Users\Jacob' is not
-        //     recognized". So resolved paths spawn WITHOUT a shell — CreateProcess
-        //     takes the argv array verbatim, spaces and all.
-        //   - the bare "agy" fallback isn't a real file, so it needs the shell to
-        //     resolve it against PATH.
-        // Either way the prompt stays a separate argv element, never concatenated.
-        // Conversation continuity, in priority order:
-        //   --conversation <id>  resume the one picked from history
-        //   -c                   continue the one this panel already started
-        //   (neither)            start fresh
-        // agy holds the history itself, so no transcript is threaded through.
         const args: string[] = [];
         if (this.conversationId) {
             args.push('--conversation', this.conversationId);
@@ -1321,70 +1592,63 @@ export class AgyChatViewProvider implements vscode.WebviewViewProvider {
             args.push('-c');
         }
         if (this.model) args.push('--model', this.model);
-        // Verified against agy 1.1.5: --mode accepts plan | accept-edits and
-        // --effort accepts low | medium | high. Auto simply omits --mode, which
-        // leaves agy on its own default rather than guessing a value for it.
         if (this.mode) args.push('--mode', this.mode);
-        if (this.effort) args.push('--effort', this.effort);
+        if (this.effort && !modelEncodesEffort(this.model)) args.push('--effort', this.effort);
         if (this.sandbox) args.push('--sandbox');
-        // Without this every file tool is auto-denied; see the `tools` getter.
         if (this.tools) args.push('--dangerously-skip-permissions');
-        // Multi-root workspaces: cwd covers only the first folder, so agy was
-        // blind to every other one the user has open. --add-dir puts them in
-        // scope (verified rc=0), which matters here because a question about a
-        // sibling folder would otherwise be answered as if it did not exist.
         for (const dir of this.extraWorkspaceDirs()) args.push('--add-dir', dir);
-        // Undocumented in --help, but real in 1.1.5 and the reason this panel
-        // can show tool rows and token counts at all: NDJSON events instead of
-        // bare prose. Confirmed shape:
-        //   {"event":"init",       "init":{cwd,tools,permission_mode}}
-        //   {"event":"step_update","step_update":{step_index,state,step_type,
-        //        tool_name?,text_delta?,duration_seconds?,usage?}}
-        //   {"event":"result",     "result":{status,response,usage,num_turns}}
-        // Invalid flags are rejected outright ("flags provided but not
-        // defined"), so this one being accepted is how we know it exists.
-        // agy's print mode gives up after 5 minutes by default and reports
-        // "timeout waiting for response". An agentic turn — browser tests, a
-        // build, a dev server — routinely runs longer, so raise the ceiling.
-        // Configurable, and 0/blank leaves agy on its own default.
+
         const printTimeout = vscode.workspace
             .getConfiguration('antigravity')
-            .get<string>('printTimeout', '30m')
+            .get<string>('printTimeout', '300m')
             .trim();
         if (printTimeout && printTimeout !== '0') {
             args.push('--print-timeout', printTimeout);
         }
         args.push('--output-format', 'stream-json');
-        args.push('-p', text);
+        // After /compact the next conversation starts from the summary. agy sees
+        // it; the transcript and the title show only what the user typed.
+        const sendText = this.compactSummary && !this.conversationId
+            ? '<previous_conversation_summary>\n' + this.compactSummary +
+              '\n</previous_conversation_summary>\n\nThis conversation continues ' +
+              'from the summary above.\n\n' + text
+            : text;
+        args.push('-p', sendText);
 
-        // Snapshot before a fresh conversation so the new .db can be identified.
-        const before = new Set(this.conversationId ? [] : this.conversationFiles());
+        const before = new Set(this.conversationId ? [] : await this.conversationFilesAsync());
         const isFresh = !this.conversationId;
         const epoch = this.epoch;
 
-        // shell:false, always. resolveAgy() returns an absolute path, so the
-        // argv array reaches CreateProcess verbatim and the prompt can never be
-        // reinterpreted as shell syntax.
         const child = spawn(cli, args, {
             cwd,
             shell: false,
-            // stdin MUST be closed. agy's own help says --print is "appended to
-            // input on stdin (if any)", so with Node's default pipe it waits for
-            // an EOF that never comes: `agy models` hung for 25s+ and returned
-            // nothing, while the identical call with stdin ignored closed in
-            // 3.2s with all 11 models. This was slowing every turn, not just the
-            // model list.
             stdio: ['ignore', 'pipe', 'pipe'],
-            env: process.env,
+            env: chatEnv(process.env, vscode.workspace.getConfiguration('antigravity').get('autoCompact', '100K')),
         });
+
+        const run: ActiveRun = {
+            id: this.nextRunId++,
+            child,
+            conversationIdAtStart: this.conversationId,
+            epoch,
+            prompt: opts.display || text,
+            input: text,
+            opts,
+            assistantText: '',
+            pendingTurns: [{ role: 'user', text: opts.display || text }],
+            toolDenied: false,
+            reportedError: false,
+            finalised: false,
+        };
+        this.activeRun = run;
         this.started = true;
-        this.current = child;
 
         let produced = false;
-        let ndjson = '';        // partial line carry-over
-        let sawEvent = false;   // did stream-json actually engage?
+        let ndjson = '';
+        let sawEvent = false;
 
         child.stdout?.on('data', (buf) => {
+            if (!this.isActive(run)) return;
             const s = buf.toString('utf8');
             if (s.trim()) produced = true;
             ndjson += s;
@@ -1398,51 +1662,49 @@ export class AgyChatViewProvider implements vscode.WebviewViewProvider {
                 try {
                     ev = JSON.parse(line);
                 } catch {
-                    // Not JSON: an agy without --output-format would print prose
-                    // here. Fall back rather than swallow the answer.
-                    this.post({ type: 'chunk', text: line + '\n' });
+                    if (this.isActive(run)) this.post({ type: 'chunk', text: line + '\n' });
                     continue;
                 }
                 sawEvent = true;
-                this.onEvent(ev);
+                this.onEvent(run, ev);
             }
         });
-        // agy prints spinners/notices to stderr; keep them out of the answer but
-        // hold the last line so a non-zero exit can say something useful.
+
         let lastErr = '';
         child.stderr?.on('data', (buf) => {
+            if (!this.isActive(run)) return;
             const s = buf.toString('utf8').trim();
             if (s) lastErr = s;
         });
+
         child.on('error', (err) => {
+            if (!this.isActive(run)) return;
+            run.finalised = true;
+            if (this.activeRun === run) this.activeRun = undefined;
             this.post({ type: 'error', text: err.message });
             if (ndjson.trim() && !sawEvent) this.post({ type: 'chunk', text: ndjson });
-            if (isFresh) this.captureTitle(before, text, epoch);
+            if (isFresh) this.captureTitle(run, before, text, epoch);
             this.post({ type: 'done' });
-            this.current = undefined;
         });
+
         child.on('close', (code) => {
-            // Drain a final line with no trailing newline. NDJSON is split on
-            // \n, so a last line agy did not terminate — which can be the
-            // result event carrying the whole answer — would otherwise sit in
-            // the buffer unparsed: the reply lost, and never saved.
+            if (!this.isActive(run)) return;
+
+            // The last line may lack a newline. Parse it before finalising the
+            // run, or onEvent sees an inactive run and drops the answer.
             const tail = ndjson.trim();
             ndjson = '';
             if (tail) {
-                try { this.onEvent(JSON.parse(tail)); sawEvent = true; }
+                try { this.onEvent(run, JSON.parse(tail)); sawEvent = true; }
                 catch { this.post({ type: 'chunk', text: tail + '\n' }); }
             }
+            if (!this.isActive(run)) return;
+            run.finalised = true;
+            if (this.activeRun === run) this.activeRun = undefined;
+            this.readQuota();
 
-            // The failure that matters most is invisible otherwise: agy exits 0
-            // with EMPTY stdout when a tool needs a permission headless mode
-            // cannot prompt for. Without this branch the panel renders a blank
-            // assistant bubble and looks broken for any prompt that reads a
-            // file — which is most real questions.
-            // A result event already gave the specific reason (invalid model
-            // and the like); do not stack a generic "exited with code 1" on it.
-            if (this.reportedError) {
+            if (run.reportedError) {
                 this.post({ type: 'done' });
-                this.current = undefined;
                 return;
             }
 
@@ -1472,65 +1734,241 @@ export class AgyChatViewProvider implements vscode.WebviewViewProvider {
                     text: lastErr || 'agy returned no output.',
                 });
             }
+            if (isFresh && !this.conversationId) {
+                this.captureTitle(run, before, run.prompt, epoch);
+            }
+            if (opts.compact && !code && run.assistantText.trim()) {
+                // Detach without 'resumed': the transcript and the summary stay
+                // on screen, and the next prompt opens a fresh agy conversation.
+                // Capped: the summary rides in argv, and Windows refuses a
+                // command line past ~32K characters.
+                this.compactSummary = run.assistantText.trim().slice(0, 24000);
+                this.epoch++;
+                this.conversationId = '';
+                this.started = false;
+                this.post({ type: 'compacted' });
+            }
             this.post({ type: 'done' });
-            this.current = undefined;
         });
     }
 
-    private kill(): void {
-        if (!this.current) return;
-        const child = this.current;
-        this.current = undefined;
-        try {
-            if (IS_WIN && child.pid) {
-                spawn('taskkill', ['/pid', String(child.pid), '/T', '/F']);
-            } else {
-                child.kill('SIGTERM');
-            }
-        } catch {
-            /* best effort */
+    private async compact(instructions: string): Promise<void> {
+        if (!this.conversationId && !this.started) {
+            this.post({ type: 'note', text: 'Nothing to compact yet.' });
+            this.post({ type: 'done' });
+            return;
         }
+        const extra = instructions.trim();
+        await this.run(COMPACT_PROMPT + (extra ? '\n\nAlso: ' + extra : ''), {
+            display: '/compact' + (extra ? ' ' + extra : ''),
+            compact: true,
+        });
     }
 
-    /**
-     * Resolve agy to an ABSOLUTE path: config → known install dirs → PATH.
-     *
-     * Always absolute, never a bare name, because a bare name previously forced
-     * `shell: true` on the spawn — and Node does not escape argv under a shell,
-     * it concatenates it. The prompt is an argv element, so a message containing
-     * `&` ran a second command. Verified: the same payload created a file with
-     * shell:true and did nothing with shell:false. Walking PATH here keeps every
-     * spawn shell-free, which removes the injection surface rather than trying
-     * to sanitise around it.
-     */
+    private async exportConversation(markdown: string): Promise<void> {
+        if (!markdown.trim()) {
+            this.post({ type: 'note', text: 'Nothing to export yet.' });
+            return;
+        }
+        const root = vscode.workspace.workspaceFolders?.[0]?.uri;
+        const stamp = new Date().toISOString().slice(0, 16).replace(/[T:]/g, '-');
+        const target = await vscode.window.showSaveDialog({
+            defaultUri: root ? vscode.Uri.joinPath(root, `antigravity-${stamp}.md`) : undefined,
+            filters: { Markdown: ['md'] },
+        });
+        if (!target) return;
+        await vscode.workspace.fs.writeFile(target, Buffer.from(markdown, 'utf8'));
+        this.post({ type: 'note', text: 'Exported to ' + vscode.workspace.asRelativePath(target) });
+    }
+
+    private async renameConversation(): Promise<void> {
+        if (!this.conversationId) {
+            this.post({ type: 'note', text: 'Send a message first; there is no conversation to rename.' });
+            return;
+        }
+        const title = await vscode.window.showInputBox({
+            prompt: 'Rename conversation',
+            value: await this.sessionTitle(this.conversationId),
+        });
+        if (!title || !title.trim()) return;
+        await this.repository.setTitle(this.conversationId, title, true);
+        this.post({ type: 'note', text: 'Renamed to "' + title.trim().slice(0, 60) + '"' });
+    }
+
+    /** agy reads AGENTS.md and GEMINI.md; open whichever the workspace has. */
+    private async openMemory(): Promise<void> {
+        const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+        if (!root) {
+            this.post({ type: 'note', text: 'Open a folder first.' });
+            return;
+        }
+        const found = ['AGENTS.md', 'GEMINI.md'].map((f) => path.join(root, f)).find((f) => existsSync(f));
+        if (!found) {
+            this.post({ type: 'note', text: 'No AGENTS.md or GEMINI.md in this workspace. Run /init to create one.' });
+            return;
+        }
+        await vscode.window.showTextDocument(vscode.Uri.file(found));
+    }
+
+    private changelog(): void {
+        const cli = this.resolveAgy();
+        if (!cli) {
+            this.post({ type: 'note', text: 'agy was not found.' });
+            return;
+        }
+        let out = '';
+        let child: ChildProcess;
+        try {
+            child = spawn(cli, ['changelog'], { shell: false, stdio: ['ignore', 'pipe', 'ignore'], env: process.env });
+        } catch {
+            this.post({ type: 'note', text: 'Could not run "agy changelog".' });
+            return;
+        }
+        const timer = setTimeout(() => { try { child.kill(); } catch { /* gone */ } }, 10000);
+        child.stdout?.on('data', (b) => { out += b.toString('utf8'); });
+        child.on('error', () => clearTimeout(timer));
+        child.on('close', () => {
+            clearTimeout(timer);
+            // Latest release only; the full history is pages long.
+            const latest = out.trim().split(/\n\s*\n(?=\d+\.\d+\.\d+:)/)[0] || '';
+            this.post({ type: 'note', text: latest || 'agy changelog returned nothing.', markdown: true });
+        });
+    }
+
+    private async locateAgy(): Promise<void> {
+        const selected = await vscode.window.showOpenDialog({
+            canSelectFiles: true,
+            canSelectFolders: false,
+            canSelectMany: false,
+            openLabel: 'Use this Antigravity CLI',
+            filters: IS_WIN
+                ? { Executables: ['exe', 'cmd', 'bat'] }
+                : undefined,
+        });
+
+        const uri = selected?.[0];
+        if (!uri) return;
+
+        await vscode.workspace
+            .getConfiguration('antigravity')
+            .update(
+                'command',
+                uri.fsPath,
+                vscode.ConfigurationTarget.Global,
+            );
+
+        this.probe();
+    }
+
+    private installDetectionTimer?: NodeJS.Timeout;
+
+    private openInstallerTerminal(): void {
+        const terminal = IS_WIN
+            ? vscode.window.createTerminal({
+                  name: 'Install Antigravity CLI',
+                  shellPath: 'powershell.exe',
+                  shellArgs: ['-NoExit'],
+                  isTransient: true,
+              })
+            : vscode.window.createTerminal({
+                  name: 'Install Antigravity CLI',
+                  isTransient: true,
+              });
+
+        terminal.show(true);
+
+        terminal.sendText(
+            IS_WIN
+                ? 'irm https://antigravity.google/cli/install.ps1 | iex'
+                : 'curl -fsSL https://antigravity.google/cli/install.sh | bash',
+            true,
+        );
+
+        this.post({
+            type: 'installing',
+            text: 'Installing the Antigravity CLI in the terminal…',
+        });
+
+        this.startInstallDetection();
+    }
+
+    private startInstallDetection(): void {
+        if (this.installDetectionTimer) {
+            clearInterval(this.installDetectionTimer);
+        }
+
+        const deadline = Date.now() + 2 * 60_000;
+
+        this.installDetectionTimer = setInterval(() => {
+            const cli = this.resolveAgy();
+
+            if (cli) {
+                clearInterval(this.installDetectionTimer);
+                this.installDetectionTimer = undefined;
+
+                this.post({
+                    type: 'installDetected',
+                    path: cli,
+                });
+
+                this.probe();
+                return;
+            }
+
+            if (Date.now() >= deadline) {
+                clearInterval(this.installDetectionTimer);
+                this.installDetectionTimer = undefined;
+
+                this.post({
+                    type: 'installPending',
+                    text: 'Installation has not been detected yet. Check the terminal for details.',
+                });
+            }
+        }, 2_000);
+    }
+
     private resolveAgy(): string | undefined {
         const configured = vscode.workspace
             .getConfiguration('antigravity')
             .get<string>('command', '')
             .trim();
+
         if (configured && configured !== 'agy') {
             return existsSync(configured) ? configured : undefined;
         }
 
-        const home = (IS_WIN ? process.env.USERPROFILE : process.env.HOME) || homedir();
+        const home = homedir();
+        const localAppData = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
+
+        const candidates = IS_WIN
+            ? [
+                  path.join(localAppData, 'agy', 'bin', 'agy.exe'),
+                  path.join(localAppData, 'agy', 'bin', 'agy.cmd'),
+                  path.join(localAppData, 'Antigravity', 'agy.exe'),
+                  path.join(localAppData, 'Antigravity', 'agy.cmd'),
+              ]
+            : [
+                  path.join(home, '.local', 'bin', 'agy'),
+                  path.join(home, '.agy', 'bin', 'agy'),
+              ];
+
+        for (const candidate of candidates) {
+            if (existsSync(candidate)) {
+                return candidate;
+            }
+        }
+
         const names = IS_WIN ? ['agy.exe', 'agy.cmd', 'agy.bat', 'agy'] : ['agy'];
-        const dirs = [
-            path.join(home, 'AppData', 'Local', 'agy', 'bin'),
-            path.join(home, '.agy', 'bin'),
-            // PATH last: the known install dirs are more specific, and this is
-            // only here so a PATH-only install still resolves to a real file.
-            ...(process.env.PATH || '').split(IS_WIN ? ';' : ':').filter(Boolean),
-        ];
-        for (const dir of dirs) {
+
+        for (const directory of (process.env.PATH || '').split(path.delimiter).filter(Boolean)) {
             for (const name of names) {
-                try {
-                    const p = path.join(dir, name);
-                    if (existsSync(p)) return p;
-                } catch {
-                    /* unreadable PATH entry — keep looking */
+                const candidate = path.join(directory, name);
+                if (existsSync(candidate)) {
+                    return candidate;
                 }
             }
         }
+
         return undefined;
     }
 
@@ -1552,7 +1990,7 @@ export class AgyChatViewProvider implements vscode.WebviewViewProvider {
         const mdjs = webview.asWebviewUri(vscode.Uri.joinPath(media, 'markdown.js'));
         const n = this.nonce();
         const csp =
-            `default-src 'none'; img-src ${webview.cspSource} data:; ` +
+            `default-src 'none'; img-src ${webview.cspSource} data: file: vscode-resource:; ` +
             `style-src ${webview.cspSource} 'unsafe-inline'; script-src 'nonce-${n}';`;
         return `<!DOCTYPE html><html lang="en"><head>
 <meta charset="UTF-8">
@@ -1567,27 +2005,35 @@ export class AgyChatViewProvider implements vscode.WebviewViewProvider {
     <svg viewBox="0 0 16 16" class="ico" aria-hidden="true"><path d="M8 3.6v8.8M3.6 8h8.8" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg></button>
 </div>
 <div id="pickerTop" class="picker picker-top" hidden></div>
-<div id="log" class="log"></div>
+<div class="log-region">
+  <div id="log" class="log" tabindex="0"></div>
+  <button id="jumpLatest" class="jump-latest" type="button" aria-label="Jump to latest activity" hidden>
+    <svg viewBox="0 0 16 16" class="ico" aria-hidden="true">
+      <path d="M8 3.2v8.6M4.6 8.5 8 11.9l3.4-3.4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+    </svg>
+    <span>New activity</span>
+  </button>
+</div>
 <div id="picker" class="picker" hidden></div>
 <form id="composer" class="composer">
+  <div id="queue" class="queue" hidden></div>
   <div class="inputwrap">
-    <div id="queue" class="queue" hidden></div>
-    <div id="tray" class="tray" hidden></div>
+    <div id="contextShelf" class="context-shelf" aria-label="Attached context" hidden></div>
     <textarea id="input" rows="1" placeholder="Ask Antigravity…" spellcheck="false"></textarea>
-    <button id="micBtn" class="micbtn" type="button" title="Dictate" hidden>
-      <svg viewBox="0 0 16 16" class="ico" aria-hidden="true"><rect x="6" y="2.4" width="4" height="7" rx="2" fill="currentColor"/><path d="M4 7.6a4 4 0 0 0 8 0M8 11.6v2" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg></button>
     <div class="tools">
       <button id="plusBtn" class="toolbtn" type="button" title="Attach a file or image">
         <svg viewBox="0 0 16 16" class="ico" aria-hidden="true"><path d="M8 3.2v9.6M3.2 8h9.6" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/></svg></button>
       <button id="slashBtn" class="toolbtn" type="button" title="Commands">
         <svg viewBox="0 0 16 16" class="ico" aria-hidden="true"><path d="M10.4 2.9 5.6 13.1" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/></svg></button>
+      <button id="quotaBtn" class="quotabtn" type="button" hidden>
+        <svg viewBox="0 0 16 16" class="ring" aria-hidden="true"><circle cx="8" cy="8" r="6"/><circle id="quotaRing" class="left" cx="8" cy="8" r="6" pathLength="100" transform="rotate(-90 8 8)"/></svg><span id="quotaText"></span></button>
       <span class="grow"></span>
       <span id="usage" class="usage" hidden></span>
-      <span id="modelBtn" class="modelchip" title="Switch model (/model)">Default</span>
-      <span id="effortBtn" class="modelchip effortchip" title="Reasoning effort (/effort)">
-        <svg viewBox="0 0 16 16" class="gauge" aria-hidden="true"><rect class="b1" x="2.2" y="9.4" width="2.6" height="4.4" rx="1"/><rect class="b2" x="6.7" y="6.6" width="2.6" height="7.2" rx="1"/><rect class="b3" x="11.2" y="3.4" width="2.6" height="10.4" rx="1"/></svg><span id="effortText">Default</span></span>
+      <span id="modelBtn" class="modelchip" title="Model and effort (/model)">Default</span>
       <span id="modeBtn" class="modelchip modechip" title="Execution mode (/mode)">
         <svg viewBox="0 0 16 16" class="bolt" aria-hidden="true"><path d="M9 2 4 9h3.2L7 14l5-7H8.8L9 2z" fill="currentColor"/></svg><span id="modeText">Auto</span></span>
+      <button id="micBtn" class="toolbtn micbtn" type="button" title="Dictate" hidden>
+        <svg viewBox="0 0 16 16" class="ico" aria-hidden="true"><rect x="6" y="2.4" width="4" height="7" rx="2" fill="currentColor"/><path d="M4 7.6a4 4 0 0 0 8 0M8 11.6v2" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg></button>
       <button id="send" class="sendbtn" type="submit" title="Send">
         <svg viewBox="0 0 16 16" class="ico" aria-hidden="true"><path d="M8 12.6V3.8M4.4 7.4 8 3.6l3.6 3.8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
     </div>
@@ -1596,5 +2042,136 @@ export class AgyChatViewProvider implements vscode.WebviewViewProvider {
 <script nonce="${n}" src="${mdjs}"></script>
 <script nonce="${n}" src="${js}"></script>
 </body></html>`;
+    }
+}
+
+export type ModelAvailabilityStatus =
+    | 'available'
+    | 'low'
+    | 'cooldown'
+    | 'exhausted'
+    | 'disabled'
+    | 'unknown';
+
+export interface ModelAvailability {
+    modelId: string;
+    status: ModelAvailabilityStatus;
+    remainingFraction?: number;
+    resetAt?: number;
+    reason?: string;
+    source: 'quota-refresh' | 'runtime-error' | 'cached';
+    checkedAt: number;
+}
+
+const RESET_DURATION_RE = /(?:(\d+)\s*d)?\s*(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?\s*(?:(\d+(?:\.\d+)?)\s*s)?/i;
+
+function parseDurationMs(text: string): number | undefined {
+    const normalized = text.trim().toLowerCase();
+    const match = normalized.match(RESET_DURATION_RE);
+    if (!match) return undefined;
+    const days = Number(match[1] || 0);
+    const hours = Number(match[2] || 0);
+    const minutes = Number(match[3] || 0);
+    const seconds = Number(match[4] || 0);
+    const duration = days * 86_400_000 + hours * 3_600_000 + minutes * 60_000 + seconds * 1_000;
+    return duration > 0 ? duration : undefined;
+}
+
+function parseResetAtFromText(errorMsg: string): number | undefined {
+    const messageMatch = errorMsg.match(/(?:quota will reset after|resets in|retry after|capacity on this model|individual quota reached)\s+([^.,\n]+)/i);
+    if (!messageMatch) return undefined;
+    const durationMs = parseDurationMs(messageMatch[1]);
+    return durationMs ? Date.now() + durationMs : undefined;
+}
+
+function isQuotaOrRateLimitError(errText: string): boolean {
+    const msgLower = errText.toLowerCase();
+    return (
+        msgLower.includes('exhausted your capacity') ||
+        msgLower.includes('individual quota reached') ||
+        msgLower.includes('quota will reset') ||
+        msgLower.includes('resource_exhausted') ||
+        msgLower.includes('rate limit') ||
+        /\b(?:http|status|code|error)\W{0,3}429\b|\b429\W{0,3}too many requests/.test(msgLower)
+    );
+}
+
+function classifyQuotaError(errorText: string, modelId: string): ModelAvailability {
+    const msgLower = errorText.toLowerCase();
+    const isExhausted =
+        msgLower.includes('exhausted your capacity') ||
+        msgLower.includes('individual quota reached') ||
+        msgLower.includes('quota will reset') ||
+        msgLower.includes('resource_exhausted');
+
+    const resetAt = parseResetAtFromText(errorText);
+
+    if (isExhausted) {
+        return {
+            modelId,
+            status: 'exhausted',
+            resetAt: resetAt || Date.now() + 2 * 3600 * 1000,
+            reason: errorText,
+            source: 'runtime-error',
+            checkedAt: Date.now(),
+        };
+    }
+
+    return {
+        modelId,
+        status: 'cooldown',
+        resetAt: resetAt || Date.now() + 60 * 1000,
+        reason: errorText,
+        source: 'runtime-error',
+        checkedAt: Date.now(),
+    };
+}
+
+export class ModelAvailabilityService {
+    private availabilityMap = new Map<string, ModelAvailability>();
+    private refreshPromise?: Promise<Record<string, ModelAvailability>>;
+    private generation = 0;
+
+    public setAvailability(modelId: string, avail: ModelAvailability): void {
+        if (!modelId) return;
+        this.availabilityMap.set(modelId, avail);
+    }
+
+    public getAvailabilityRecord(): Record<string, ModelAvailability> {
+        const out: Record<string, ModelAvailability> = {};
+        const now = Date.now();
+        for (const [k, v] of this.availabilityMap.entries()) {
+            // A passed reset time means the entry is stale. Returning it made the
+            // panel re-mark the model, hit the reset again and refresh every second.
+            if (v.resetAt && v.resetAt <= now) {
+                this.availabilityMap.delete(k);
+                continue;
+            }
+            out[k] = v;
+        }
+        return out;
+    }
+
+    public async refresh(force = false): Promise<Record<string, ModelAvailability>> {
+        if (this.refreshPromise && !force) {
+            return this.refreshPromise;
+        }
+
+        const gen = ++this.generation;
+
+        this.refreshPromise = this.performRefresh().then((res) => {
+            if (gen !== this.generation) return {};
+            return res;
+        }).finally(() => {
+            if (gen === this.generation) {
+                this.refreshPromise = undefined;
+            }
+        });
+
+        return this.refreshPromise;
+    }
+
+    private async performRefresh(): Promise<Record<string, ModelAvailability>> {
+        return this.getAvailabilityRecord();
     }
 }

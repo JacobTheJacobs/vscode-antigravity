@@ -2,12 +2,18 @@
   "name": "antigravity-chat",
   "displayName": "Antigravity CLI Copilot",
   "description": "Gemini chat in a VS Code side panel, powered by Google's Antigravity CLI (agy). Streaming replies, tool calls, inline images. Unofficial.",
-  "version": "4.0.0",
+  "version": "4.2.1",
   "publisher": "JacobTheJacobs",
   "license": "MIT",
   "icon": "images/icon.png",
   "engines": {
     "vscode": "^1.85.0"
+  },
+  "capabilities": {
+    "virtualWorkspaces": {
+      "supported": false,
+      "description": "Antigravity CLI requires a local filesystem workspace."
+    }
   },
   "categories": [
     "AI",
@@ -69,14 +75,23 @@
           "default": "agy",
           "description": "Command or full path for the Antigravity CLI. Leave as 'agy' to auto-detect from ~/AppData/Local/agy/bin or PATH."
         },
+        "antigravity.autoCompact": {
+          "type": "string",
+          "default": "100K",
+          "description": "Summarize a chat automatically once its context reaches this size, so long chats use less quota. A token count ('100K', '0.5M') or a share of the model's context window ('80%'). A summary can lose small details from early in the chat. Set 'off' for agy's own threshold."
+        },
         "antigravity.printTimeout": {
           "type": "string",
-          "default": "30m",
-          "description": "How long a single turn may run before agy gives up (its --print-timeout). Use a Go duration like '30m' or '90m'. agy's own default is 5m, which agentic turns (browser tests, builds) often exceed. Set '0' to leave agy on its default."
+          "default": "300m",
+          "description": "How long a single turn may run before agy gives up (its --print-timeout). Use a Go duration like '30m', '120m', or '300m'. agy's own default is 5m, which agentic turns (browser tests, builds) often exceed. Set '0' to leave agy on its default."
         }
       }
     },
     "commands": [
+      {
+        "command": "antigravity.addSelectionToChat",
+        "title": "Antigravity: Add Selection to Chat"
+      },
       {
         "command": "antigravity.askAboutSelection",
         "title": "Antigravity: Ask About Selection"
@@ -84,20 +99,45 @@
       {
         "command": "antigravity.newSession",
         "title": "Antigravity: New Conversation"
+      },
+      {
+        "command": "antigravity.addFileToChat",
+        "title": "Antigravity: Add File to Chat"
+      },
+      {
+        "command": "antigravity.addFolderToChat",
+        "title": "Antigravity: Add Folder to Chat"
       }
     ],
     "menus": {
       "editor/context": [
         {
-          "command": "antigravity.askAboutSelection",
+          "command": "antigravity.addSelectionToChat",
           "when": "editorHasSelection",
           "group": "navigation@1"
+        },
+        {
+          "command": "antigravity.askAboutSelection",
+          "when": "editorHasSelection",
+          "group": "navigation@2"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "antigravity.addFileToChat",
+          "when": "!explorerResourceIsFolder",
+          "group": "navigation@10"
+        },
+        {
+          "command": "antigravity.addFolderToChat",
+          "when": "explorerResourceIsFolder",
+          "group": "navigation@10"
         }
       ]
     },
     "keybindings": [
       {
-        "command": "antigravity.askAboutSelection",
+        "command": "antigravity.addSelectionToChat",
         "key": "ctrl+alt+a",
         "mac": "cmd+alt+a",
         "when": "editorHasSelection"
@@ -108,7 +148,8 @@
     "vscode:prepublish": "npm run compile",
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./",
-    "lint": "eslint src --ext ts"
+    "lint": "eslint src --ext ts",
+    "test": "npm run compile && node test/run.js"
   },
   "devDependencies": {
     "@types/node": "18.x",

@@ -20,7 +20,7 @@
 <div id="picker" class="picker" hidden></div>
 <form id="composer" class="composer"><div class="inputwrap">
   <div id="queue" class="queue" hidden></div>
-  <div id="tray" class="tray" hidden></div>
+  <div id="contextShelf" class="context-shelf" hidden></div>
   <textarea id="input" rows="1" placeholder="Ask Antigravity…"></textarea>
   <button id="micBtn" class="micbtn" type="button" hidden></button>
   <div class="tools">
@@ -61,7 +61,7 @@
   const P  = () => document.getElementById('picker');
   const PT = () => document.getElementById('pickerTop');
   const L  = () => document.getElementById('log');
-  const TR = () => document.getElementById('tray');
+  const TR = () => document.getElementById('contextShelf');
   const Q  = () => document.getElementById('queue');
   const input = document.getElementById('input');
   const form  = document.getElementById('composer');
@@ -276,11 +276,11 @@
     return Array.prototype.slice.call(Q().querySelectorAll('.qtext')).map(n=>n.textContent).join('');
   }, 'abcde');
   check('removing the middle keeps the rest in order', () => {
-    Q().querySelectorAll('.qx')[2].click();
+    Q().querySelectorAll('.qx.del')[2].click();
     return Array.prototype.slice.call(Q().querySelectorAll('.qtext')).map(n=>n.textContent).join('');
   }, 'abde');
   check('removing them all hides the tray', () => {
-    while (Q().querySelector('.qx')) Q().querySelector('.qx').click();
+    while (Q().querySelector('.qx.del')) Q().querySelector('.qx.del').click();
     return Q().hidden;
   }, 'true');
   check('a slash command while busy is NOT queued', () => {
@@ -315,6 +315,23 @@
   check('an empty catalog says nothing to show', () => {
     reset(); __reply({type:'slash', query:'/zzz', commands:[]});
     return P().textContent.toLowerCase().indexOf('nothing') >= 0;
+  }, 'true');
+  check('a filtered answer does not shrink the catalog', () => {
+    reset();
+    __reply({type:'slash', query:'/', commands:[{name:'/aa',description:''},{name:'/bb',description:''}]});
+    __reply({type:'slash', query:'/a', commands:[{name:'/aa',description:''}]});
+    const shown = rows().length;
+    document.body.click(); document.getElementById('slashBtn').click();
+    return shown + ', ' + /\/bb/.test(P().textContent);
+  }, '1, true');
+  const typing = (v) => { input.value = v; input.dispatchEvent(new Event('input',{bubbles:true})); };
+  check('deleting back to "/" keeps the command menu open', () => {
+    reset(); typing('/a'); typing('/');
+    return P().hidden + ' ' + (rows().length > 1);
+  }, 'false true');
+  check('typing a command\u2019s arguments closes the menu', () => {
+    reset(); typing('/compact'); typing('/compact keep');
+    const r = P().hidden; input.value = ''; return r;
   }, 'true');
   check('a 40-row catalog still renders', () => {
     reset();
@@ -437,7 +454,7 @@
   }, 200);
   check('an attachment with no thumbnail still chips', () => {
     reset(); __reply({type:'pasted', path:'x.png', name:'x.png', src:''});
-    return TR().querySelectorAll('.chipimg').length + '/' + TR().querySelectorAll('img').length;
+    return TR().querySelectorAll('.context-item-image').length + '/' + TR().querySelectorAll('img').length;
   }, '1/0');
   check('a failed paste reports rather than silently dropping', () => {
     reset(); __reply({type:'pasteFailed', reason:'disk full'});
@@ -531,6 +548,190 @@
     rows()[0].click();
     return JSON.stringify(window.__sent.filter(m=>m.type==='setModel').map(m=>m.model));
   }, '["gemini-3.6-flash"]');
+  /* One row per model family, named by agy minus the level; the level is on
+     the effort slider. */
+  check('a model row shows agy’s name without the level', () => {
+    reset(); __reply({type:'models', models:['gemini-3.6-flash-high'],
+      modelLabels:{'gemini-3.6-flash-high':'Gemini 3.6 Flash (High)'}, current:'', open:true});
+    return rows()[0].querySelector('.name').textContent + ' | ' +
+           rows()[0].querySelector('.meta').textContent;
+  }, 'Gemini 3.6 Flash | High');
+  check('a named model still sends the bare id', () => {
+    reset(); __reply({type:'models', models:['gemini-3.6-flash-high'],
+      modelLabels:{'gemini-3.6-flash-high':'Gemini 3.6 Flash (High)'}, current:'', open:true});
+    window.__sent.length = 0;
+    rows()[0].click();
+    return JSON.stringify(window.__sent.filter(m=>m.type==='setModel').map(m=>m.model));
+  }, '["gemini-3.6-flash-high"]');
+  /* Older agy prints ids alone — the slug fallback must still render. */
+  check('a model without a name falls back to its slug', () => {
+    reset(); __reply({type:'models', models:['gemini-3.6-flash-high'], current:'', open:true});
+    return rows()[0].querySelector('.name').textContent;
+  }, 'Gemini 3.6 Flash');
+  check('an empty list says why', () => {
+    reset(); __reply({type:'models', models:[], current:'', open:true,
+      reason:'agy was not found. Set "antigravity.command" to its full path.'});
+    return rows()[0].querySelector('.meta').textContent;
+  }, 'agy was not found. Set "antigravity.command" to its full path.');
+  /* An availability-only message carries no list; overwriting on it emptied
+     the very menu the quota banner tells you to pick from. */
+  check('an availability update keeps the model list', () => {
+    reset(); __reply({type:'models', models:['gemini-3.6-flash-high'],
+      modelLabels:{'gemini-3.6-flash-high':'Gemini 3.6 Flash (High)'}, current:''});
+    __reply({type:'models', current:'', availability:{}});
+    document.body.click();                         // close whatever a prior check left open
+    document.getElementById('modelBtn').click();   // reopens from the cache
+    return rows()[0].querySelector('.name').textContent;
+  }, 'Gemini 3.6 Flash');
+  check('a model name cannot inject', () => {
+    reset(); window.__xss = 0;
+    __reply({type:'models', models:['m'], modelLabels:{m: XSS}, current:'', open:true});
+    return 'fired=' + window.__xss + ', imgs=' + P().querySelectorAll('img').length;
+  }, 'fired=0, imgs=0');
+
+  /* ============ 11b. MODEL FAMILIES + EFFORT ============ */
+  sec('model families');
+  const FAM = {type:'models', models:['gemini-3.8-flash-high','gemini-3.8-flash-medium','gemini-3.8-flash-low',
+      'gemini-3.1-pro-high','gemini-3.1-pro-low','claude-sonnet-4-6','gpt-oss-120b-medium'],
+    modelLabels:{'gemini-3.8-flash-high':'Gemini 3.8 Flash (High)','gemini-3.8-flash-medium':'Gemini 3.8 Flash (Medium)',
+      'gemini-3.8-flash-low':'Gemini 3.8 Flash (Low)','gemini-3.1-pro-high':'Gemini 3.1 Pro (High)',
+      'gemini-3.1-pro-low':'Gemini 3.1 Pro (Low)','claude-sonnet-4-6':'Claude Sonnet 4.6 (Thinking)',
+      'gpt-oss-120b-medium':'GPT-OSS 120B (Medium)'}};
+  const famOpen = (cur) => { reset(); __reply(Object.assign({}, FAM, {current:cur, open:true})); };
+  check('variants collapse to one row per family', () => {
+    famOpen('gemini-3.1-pro-low');
+    return [...P().querySelectorAll('.pick[data-act="family"] .name')].map(n=>n.textContent).join(', ');
+  }, 'Gemini 3.8 Flash, Gemini 3.1 Pro, Claude Sonnet 4.6 (Thinking), GPT-OSS 120B');
+  check('the chip reads model then level', () => {
+    famOpen('gemini-3.1-pro-low');
+    return document.getElementById('modelBtn').textContent;
+  }, 'Gemini 3.1 Pro Low');
+  check('the model menu ends with an effort slider over the family levels', () => {
+    famOpen('gemini-3.8-flash-medium');
+    const sl = P().querySelector('[data-slider="effort"]');
+    return [...sl.querySelectorAll('.slider-dot')].map(d=>d.dataset.effort).join(',') + ' @' + sl.getAttribute('aria-valuetext');
+  }, 'low,medium,high @Medium');
+  check('moving the slider switches the variant id', () => {
+    famOpen('gemini-3.8-flash-medium');
+    window.__sent.length = 0;
+    const sl = P().querySelector('[data-slider="effort"]');
+    sl.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true}));
+    return JSON.stringify(window.__sent.filter(m=>m.type==='setModel'||m.type==='setEffort').map(m=>m.model||m.effort));
+  }, '["gemini-3.8-flash-high"]');
+  check('switching family keeps the level when it exists', () => {
+    famOpen('gemini-3.8-flash-low');
+    window.__sent.length = 0;
+    P().querySelector('.pick[data-act="family"][data-value="gemini-3.1-pro"]').click();
+    return window.__sent.filter(m=>m.type==='setModel').map(m=>m.model).join();
+  }, 'gemini-3.1-pro-low');
+  check('switching family lands on the nearest level otherwise', () => {
+    famOpen('gemini-3.8-flash-medium');
+    window.__sent.length = 0;
+    P().querySelector('.pick[data-act="family"][data-value="gemini-3.1-pro"]').click();
+    return window.__sent.filter(m=>m.type==='setModel').map(m=>m.model).join();
+  }, 'gemini-3.1-pro-high');
+  check('a model that fixes its own level gets a disabled slider', () => {
+    famOpen('claude-sonnet-4-6');
+    return !!P().querySelector('.slider.disabled') + ' ' + !P().querySelector('[data-slider="effort"]');
+  }, 'true true');
+  check('Default uses --effort with the levels its model has', () => {
+    famOpen('');
+    const sl = P().querySelector('[data-slider="effort"]');
+    return [...sl.querySelectorAll('.slider-dot')].map(d=>d.dataset.effort||'default').join(',');
+  }, 'default,low,medium,high');
+  const HYD = {type:'models', models:['gemini-4-hydrogen-high','gemini-4-hydrogen-xhigh','gemini-4-hydrogen-medium','gemini-4-hydrogen-low'],
+    modelLabels:{'gemini-4-hydrogen-high':'Gemini 4 Hydrogen (High)','gemini-4-hydrogen-xhigh':'Gemini 4 Hydrogen (XHigh)',
+      'gemini-4-hydrogen-medium':'Gemini 4 Hydrogen (Medium)','gemini-4-hydrogen-low':'Gemini 4 Hydrogen (Low)'}};
+  const hydOpen = (cur) => { reset(); __reply(Object.assign({}, HYD, {current:cur, open:true})); };
+  const stops = () => [...P().querySelectorAll('.slider-dot')].map(d=>d.dataset.effort||'default').join(',');
+  check('Gemini 4 Hydrogen is one row with four levels', () => {
+    hydOpen('gemini-4-hydrogen-xhigh');
+    return [...P().querySelectorAll('.pick[data-act="family"] .name')].map(n=>n.textContent).join('|') + ' ' +
+      stops() + ' ' + document.getElementById('modelBtn').textContent;
+  }, 'Gemini 4 Hydrogen low,medium,high,xhigh Gemini 4 Hydrogen Extra high');
+  check('Default offers the levels of the only listed model', () => { hydOpen(''); return stops(); },
+    'default,low,medium,high,xhigh');
+  const banner = (list, cur) => {
+    reset(); __reply(Object.assign({}, list, {current:cur, availability:{[cur]:{status:'exhausted'}}}));
+    const b = document.getElementById('quotaBanner');
+    const sw = b && b.querySelector('[data-act="switch-model"]');
+    const r = !!b + ' ' + (sw ? sw.dataset.model : 'none');
+    __reply({type:'models', current:'', availability:{}});
+    return r;
+  };
+  check('a late model list does not reopen a closed menu', () => {
+    reset(); document.body.click();
+    document.getElementById('modelBtn').click();
+    document.getElementById('modelBtn').click();
+    __reply(Object.assign({}, HYD, {current:'', open:true}));
+    return P().hidden;
+  }, 'true');
+  check('refreshing the open model menu keeps its elements', () => {
+    hydOpen('gemini-4-hydrogen-low');
+    const knob = P().querySelector('.slider-knob'), row = rows()[0];
+    __reply(Object.assign({}, HYD, {current:'gemini-4-hydrogen-high', open:true}));
+    return (knob === P().querySelector('.slider-knob')) + ' ' + (row === rows()[0]) + ' ' +
+      P().querySelector('[data-slider]').getAttribute('aria-valuetext');
+  }, 'true true High');
+  check('a switch flips in place, from anywhere on its row', () => {
+    reset(); __reply({type:'modes', mode:'', effort:'', sandbox:false, tools:true, open:'effort'});
+    window.__sent.length = 0;
+    const sw = P().querySelector('[data-toggle="sandbox"]');
+    sw.closest('.pick').click();
+    return (sw === P().querySelector('[data-toggle="sandbox"]')) + ' ' + sw.classList.contains('on') + ' ' +
+      sw.getAttribute('aria-checked') + ' ' + JSON.stringify(window.__sent);
+  }, 'true true true [{"type":"setSandbox","on":true}]');
+  check('quota banner never offers the same model or a retired one', () => banner(HYD, 'gemini-4-hydrogen-high'), 'true none');
+  check('quota banner offers another model when there is one', () => banner(FAM, 'gemini-3.8-flash-high'), 'true gemini-3.1-pro-high');
+
+  /* ============ 11c. ACTION MENU + PANEL COMMANDS ============ */
+  sec('action menu');
+  const actions = () => { reset(); document.body.click(); document.getElementById('slashBtn').click(); return P(); };
+  check('the / button opens sections like Claude Code', () => {
+    return [...actions().querySelectorAll('.picker-sec')].map(n=>n.textContent).join(', ');
+  }, 'Context, Model, Customize, Slash commands');
+  check('the filter narrows rows', () => {
+    __reply({type:'slashCatalog', commands:[{name:'/compact', description:'Summarize', target:'native'}]});
+    const p = actions(), f = p.querySelector('.picker-filter input');
+    f.value = 'compact'; f.dispatchEvent(new Event('input'));
+    return [...p.querySelectorAll('.pick .name')].map(n=>n.textContent).join(', ');
+  }, 'Compact conversation, /compact');
+  check('Enter in the filter runs the first match', () => {
+    const p = actions(), f = p.querySelector('.picker-filter input');
+    f.value = 'rename'; f.dispatchEvent(new Event('input'));
+    window.__sent.length = 0;
+    f.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));
+    return window.__sent.map(m=>m.type).join();
+  }, 'renameConversation');
+  check('the / button toggles the menu shut', () => {
+    actions(); document.getElementById('slashBtn').click();
+    return P().hidden;
+  }, true);
+  check('/compact with instructions posts compact and shows the turn', () => {
+    reset(); window.__sent.length = 0;
+    type('/compact keep the API notes');
+    const m = window.__sent.find(x=>x.type==='compact');
+    return (m && m.instructions) + ' | ' + [...document.querySelectorAll('.turn.user')].pop().textContent.includes('/compact keep the API notes');
+  }, 'keep the API notes | true');
+  check('a submitted command closes the typed-command list', () => {
+    reset(); __reply({type:'slash', query:'/', commands:[{name:'/compact',description:'x'}]});
+    type('/compact'); __reply({type:'done'});
+    return P().hidden;
+  }, true);
+  check('a compacted reply draws the divider', () => {
+    __reply({type:'compacted'}); __reply({type:'done'});
+    return !!document.querySelector('.compact-divider');
+  }, true);
+  check('other commands with text still go to agy', () => {
+    reset(); window.__sent.length = 0;
+    type('/goal ship it');
+    return window.__sent.filter(m=>m.type==='send').map(m=>m.text).join();
+  }, '/goal ship it');
+  check('a note cannot inject', () => {
+    reset(); window.__xss = 0;
+    __reply({type:'note', text: XSS}); __reply({type:'note', text: XSS, markdown:true});
+    return 'fired=' + window.__xss + ', imgs=' + document.querySelectorAll('.note img').length;
+  }, 'fired=0, imgs=0');
 
   /* ============ 12. NO SCRIPT ERRORS ============ */
 

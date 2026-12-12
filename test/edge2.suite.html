@@ -20,7 +20,7 @@
 <div id="picker" class="picker" hidden></div>
 <form id="composer" class="composer"><div class="inputwrap">
   <div id="queue" class="queue" hidden></div>
-  <div id="tray" class="tray" hidden></div>
+  <div id="contextShelf" class="context-shelf" hidden></div>
   <textarea id="input" rows="1" placeholder="Ask Antigravity…"></textarea>
   <button id="micBtn" class="micbtn" type="button" hidden></button>
   <div class="tools">
@@ -63,7 +63,7 @@
     log.push((ok?'PASS  ':'FAIL  ')+label+': '+got+(ok||want===undefined?'':'   [want '+want+']'));
   }
   const P=()=>document.getElementById('picker'), PT=()=>document.getElementById('pickerTop');
-  const L=()=>document.getElementById('log'), TR=()=>document.getElementById('tray');
+  const L=()=>document.getElementById('log'), TR=()=>document.getElementById('contextShelf');
   const Q=()=>document.getElementById('queue');
   const input=document.getElementById('input'), form=document.getElementById('composer');
   const send=document.getElementById('send');
@@ -316,7 +316,7 @@
     __reply({type:'resumed', id:''});
     return 'turns=' + L().querySelectorAll('.turn').length +
       ', queue=' + Q().querySelectorAll('.queueitem').length +
-      ', tray=' + TR().querySelectorAll('.chipimg').length;
+      ', tray=' + TR().querySelectorAll('.context-item-image').length;
   }, 'turns=0, queue=0, tray=0');
 
   /* ============ BYLINE ============ */

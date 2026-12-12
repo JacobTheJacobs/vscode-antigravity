@@ -38,21 +38,95 @@
     vscode.postMessage({ type: "connect" });
   }
 
+  const LOADING_PHRASES = [
+    "Thinking",
+    "Pondering solution",
+    "Analyzing codebase",
+    "Synthesizing response",
+    "Reticulating splines",
+    "Consulting neural pathways",
+    "Formulating plan",
+    "Brewing context",
+    "Inspecting workspace",
+    "Deciphering intent",
+    "Resolving dependencies",
+    "Warming up reasoning engine",
+    "Evaluating logic",
+    "Gathering context",
+    "Crunching numbers",
+    "Connecting nodes",
+    "Optimizing approach",
+    "Drafting response",
+    "Checking references",
+    "Assembling output"
+  ];
+  let phraseTimer = null;
+
   /* A prompt in a large repo can take 20s+. Static dots read as "frozen", so
-     count the seconds — the same information, but it proves it's alive. */
+     count the seconds and cycle Claude Code style action verbs to prove it's alive. */
   function startElapsed(el) {
     stopElapsed();
     const started = Date.now();
+    let phraseIdx = 0;
     elapsedTimer = setInterval(() => {
       const s = Math.round((Date.now() - started) / 1000);
       const label = el.querySelector(".elapsed");
       if (label) label.textContent = s >= 1 ? ` ${s}s` : "";
     }, 1000);
+
+    phraseTimer = setInterval(() => {
+      const phraseEl = el.querySelector(".thinking-phrase");
+      if (phraseEl) {
+        phraseIdx = (phraseIdx + 1) % LOADING_PHRASES.length;
+        phraseEl.classList.add("fade");
+        setTimeout(() => {
+          phraseEl.textContent = LOADING_PHRASES[phraseIdx];
+          phraseEl.classList.remove("fade");
+        }, 150);
+      }
+    }, 2500);
+  }
+
+  const activeToolTimers = new Map();
+
+  function startToolTimer(row) {
+    if (activeToolTimers.has(row)) return;
+    const started = Date.now();
+    const timer = setInterval(() => {
+      const s = ((Date.now() - started) / 1000).toFixed(1);
+      const meta = row.querySelector(".toolmeta");
+      if (meta && row.dataset.state === "active") {
+        meta.textContent = "running… " + s + "s";
+      }
+    }, 200);
+    activeToolTimers.set(row, timer);
+  }
+
+  function stopToolTimer(row) {
+    const timer = activeToolTimers.get(row);
+    if (timer) {
+      clearInterval(timer);
+      activeToolTimers.delete(row);
+    }
+  }
+
+  function stopAllToolTimers() {
+    for (const timer of activeToolTimers.values()) {
+      clearInterval(timer);
+    }
+    activeToolTimers.clear();
+  }
+
+  function stopThinkingTimers() {
+    if (elapsedTimer) clearInterval(elapsedTimer);
+    if (phraseTimer) clearInterval(phraseTimer);
+    elapsedTimer = null;
+    phraseTimer = null;
   }
 
   function stopElapsed() {
-    if (elapsedTimer) clearInterval(elapsedTimer);
-    elapsedTimer = null;
+    stopThinkingTimers();
+    stopAllToolTimers();
   }
 
   showEmpty();
@@ -61,16 +135,22 @@
     let extra = "";
     if (connState === "connecting") {
       extra = '<div class="empty-conn">Connecting to Antigravity…</div>';
+    } else if (connState === "installing") {
+      extra = '<div class="empty-conn">' + esc(connDetail || "Installing Antigravity CLI in terminal…") + "</div>" +
+        '<div class="empty-actions">' +
+        '<button class="empty-connect ghost" type="button" data-act="locate">Select existing agy</button>' +
+        '<button class="empty-link" type="button" data-act="connect">Check installation</button>' +
+        '</div>';
     } else if (connState === "bad") {
-      // Only a failure is worth words. A working connection says nothing.
       extra =
         '<div class="empty-conn bad">' + esc(connDetail || "agy did not respond") + "</div>" +
         (connNotFound
-          // No agy at all: offer to install it, plus a quieter retry for anyone
-          // who just installed it in a terminal.
-          ? '<button class="empty-install" type="button" data-act="install">Install the Antigravity CLI</button>' +
-            '<button class="empty-connect ghost" type="button" data-act="connect">I already have it — reconnect</button>'
-          : '<button class="empty-connect" type="button" data-act="connect">Connect</button>');
+          ? '<div class="empty-actions">' +
+            '<button class="empty-install" type="button" data-act="install">Install Antigravity CLI</button>' +
+            '<button class="empty-connect ghost" type="button" data-act="locate">Select existing agy</button>' +
+            '<button class="empty-link" type="button" data-act="connect">Check again</button>' +
+            '</div>'
+          : '<button class="empty-connect" type="button" data-act="connect">Reconnect</button>');
     }
     log.innerHTML =
       '<div class="empty"><b>Antigravity</b><br>' +
@@ -80,9 +160,6 @@
         ? '<div class="empty-ver">' +
           (extVersion ? "v" + esc(extVersion) : "") +
           (extVersion && extAuthor ? " · " : "") +
-          // The maintainer's name opens the repo. A byline you cannot follow
-          // is decoration; this is the one place someone looks for "who made
-          // this and where do I report a bug".
           (extAuthor
             ? '<a href="#" class="empty-repo" data-act="repo">' + esc(extAuthor) + "</a>"
             : "") +
@@ -99,6 +176,177 @@
     if (e) e.remove();
   }
 
+  const jumpLatest = document.getElementById("jumpLatest");
+  const BOTTOM_THRESHOLD_PX = 72;
+  let followTail = true;
+  let scrollFrame = 0;
+
+  function isNearBottom() {
+    return (log.scrollHeight - log.scrollTop - log.clientHeight) <= BOTTOM_THRESHOLD_PX;
+  }
+
+  function paintJumpLatest() {
+    if (!jumpLatest) return;
+    const shouldShow = !followTail && log.scrollHeight > log.clientHeight;
+    jumpLatest.hidden = !shouldShow;
+  }
+
+  function stopFollowingTail() {
+    followTail = false;
+    if (scrollFrame) {
+      cancelAnimationFrame(scrollFrame);
+      scrollFrame = 0;
+    }
+    paintJumpLatest();
+  }
+
+  function scrollToLatest(force = false) {
+    if (!force && !followTail) {
+      paintJumpLatest();
+      return;
+    }
+
+    if (scrollFrame) {
+      cancelAnimationFrame(scrollFrame);
+    }
+
+    scrollFrame = requestAnimationFrame(() => {
+      scrollFrame = 0;
+      log.scrollTop = log.scrollHeight;
+      followTail = true;
+      paintJumpLatest();
+    });
+  }
+
+  log.addEventListener("wheel", stopFollowingTail, { passive: true });
+  log.addEventListener("touchstart", stopFollowingTail, { passive: true });
+  log.addEventListener("pointerdown", (event) => {
+    if (event.target === log) {
+      stopFollowingTail();
+    }
+  });
+
+  log.addEventListener("scroll", () => {
+    if (isNearBottom()) {
+      followTail = true;
+    } else if (!scrollFrame) {
+      followTail = false;
+    }
+    paintJumpLatest();
+  }, { passive: true });
+
+  if (jumpLatest) {
+    jumpLatest.addEventListener("click", () => {
+      followTail = true;
+      scrollToLatest(true);
+      input.focus();
+    });
+  }
+
+  const LONG_PROMPT_CHAR_LIMIT = 1200;
+  const LONG_PROMPT_LINE_LIMIT = 10;
+  const PROMPT_PREVIEW_CHAR_LIMIT = 700;
+  const PROMPT_PREVIEW_LINE_LIMIT = 6;
+
+  const promptData = new WeakMap();
+
+  function promptStats(text) {
+    return {
+      characters: text.length,
+      lines: text.split(/\r?\n/).length
+    };
+  }
+
+  function isLongPrompt(text) {
+    const stats = promptStats(text);
+    return stats.characters > LONG_PROMPT_CHAR_LIMIT || stats.lines > LONG_PROMPT_LINE_LIMIT;
+  }
+
+  function createPromptPreview(text) {
+    const lines = text.split(/\r?\n/);
+    let preview = lines.slice(0, PROMPT_PREVIEW_LINE_LIMIT).join("\n");
+    if (preview.length > PROMPT_PREVIEW_CHAR_LIMIT) {
+      preview = preview.slice(0, PROMPT_PREVIEW_CHAR_LIMIT);
+    }
+    return preview.trimEnd();
+  }
+
+  function formatPromptSize(text) {
+    const stats = promptStats(text);
+    return stats.characters.toLocaleString() + " characters · " + stats.lines.toLocaleString() + (stats.lines === 1 ? " line" : " lines");
+  }
+
+  function renderUserPrompt(bubble, text) {
+    if (!isLongPrompt(text)) {
+      bubble.textContent = text;
+      return;
+    }
+
+    const turn = bubble.parentElement;
+    const preview = createPromptPreview(text);
+
+    promptData.set(bubble, {
+      full: text,
+      preview: preview
+    });
+
+    bubble.classList.add("user-prompt", "collapsed");
+    bubble.textContent = preview + "…";
+
+    const footer = document.createElement("div");
+    footer.className = "prompt-footer";
+
+    const stats = document.createElement("span");
+    stats.className = "prompt-stats";
+    stats.textContent = "Long prompt · " + formatPromptSize(text);
+
+    const toggle = document.createElement("button");
+    toggle.type = "button";
+    toggle.className = "prompt-toggle";
+    toggle.textContent = "Show full prompt";
+    toggle.setAttribute("aria-expanded", "false");
+
+    const copy = document.createElement("button");
+    copy.type = "button";
+    copy.className = "prompt-copy";
+    copy.textContent = "Copy";
+
+    toggle.addEventListener("click", () => {
+      const data = promptData.get(bubble);
+      if (!data) return;
+
+      const expanded = toggle.getAttribute("aria-expanded") === "true";
+
+      if (expanded) {
+        bubble.textContent = data.preview + "…";
+        bubble.classList.add("collapsed");
+        toggle.textContent = "Show full prompt";
+        toggle.setAttribute("aria-expanded", "false");
+        paintJumpLatest();
+      } else {
+        bubble.textContent = data.full;
+        bubble.classList.remove("collapsed");
+        toggle.textContent = "Collapse prompt";
+        toggle.setAttribute("aria-expanded", "true");
+      }
+    });
+
+    copy.addEventListener("click", async () => {
+      const data = promptData.get(bubble);
+      if (!data) return;
+
+      await navigator.clipboard.writeText(data.full);
+
+      copy.textContent = "Copied";
+      setTimeout(() => {
+        copy.textContent = "Copy";
+      }, 1200);
+    });
+
+    footer.append(stats, toggle, copy);
+    if (turn) turn.appendChild(footer);
+  }
+
   function addTurn(role, text) {
     clearEmpty();
     const turn = document.createElement("div");
@@ -108,11 +356,21 @@
     label.textContent = role === "user" ? "You" : role === "error" ? "Error" : "Antigravity";
     const bubble = document.createElement("div");
     bubble.className = "bubble";
-    if (text != null) bubble.textContent = text;
+
     turn.appendChild(label);
     turn.appendChild(bubble);
     log.appendChild(turn);
-    scroll();
+
+    if (text != null) {
+      turn.dataset.raw = String(text);
+      if (role === "user") {
+        renderUserPrompt(bubble, String(text));
+      } else {
+        bubble.textContent = String(text);
+      }
+    }
+
+    scrollToLatest(role === "user");
     return bubble;
   }
 
@@ -123,10 +381,10 @@
     turn.dataset.thinking = "1";
     turn.innerHTML =
       '<div class="role">Antigravity</div>' +
-      '<div class="thinking">Thinking<span class="dots"><span></span><span></span><span></span></span>' +
+      '<div class="thinking"><span class="thinking-phrase">Thinking</span><span class="dots"><span></span><span></span><span></span></span>' +
       '<span class="elapsed"></span></div>';
     log.appendChild(turn);
-    scroll();
+    scrollToLatest();
     startElapsed(turn);
     return turn;
   }
@@ -137,6 +395,10 @@
       vscode.postMessage({ type: "installAgy" });
       return;
     }
+    if (e.target.closest('[data-act="locate"]')) {
+      vscode.postMessage({ type: "locateAgy" });
+      return;
+    }
     if (e.target.closest('[data-act="repo"]')) {
       e.preventDefault();
       vscode.postMessage({ type: "openRepo" });
@@ -145,6 +407,13 @@
     if (e.target.closest('[data-act="star"]')) {
       e.preventDefault();
       vscode.postMessage({ type: "openRepo" });
+      return;
+    }
+    const fileLink = e.target.closest(".md-file-link");
+    if (fileLink) {
+      e.preventDefault();
+      const p = fileLink.dataset.path || fileLink.getAttribute("title");
+      if (p) vscode.postMessage({ type: "openFile", path: p });
       return;
     }
     const btn = e.target.closest("[data-copy]");
@@ -255,14 +524,21 @@
       log.appendChild(row);
       toolRows[step.index] = row;
     }
-    row.dataset.state = String(step.state || "").toLowerCase();
+    const state = String(step.state || "").toLowerCase();
+    row.dataset.state = state;
     row.querySelector(".toolname").textContent = step.name;
     const meta = row.querySelector(".toolmeta");
-    meta.textContent =
-      step.state === "ACTIVE" ? "running…"
-      : step.state === "ERROR" ? "failed"
-      : (typeof step.seconds === "number" ? step.seconds.toFixed(2) + "s" : "done");
-    scroll();
+
+    if (state === "active") {
+      meta.textContent = "running…";
+      startToolTimer(row);
+    } else {
+      stopToolTimer(row);
+      meta.textContent =
+        state === "error" || state === "failed" ? "failed"
+        : (typeof step.seconds === "number" ? step.seconds.toFixed(2) + "s" : "done");
+    }
+    scrollToLatest();
   }
 
   /* agy writes generated pictures to disk and only mentions the path, so the
@@ -283,7 +559,7 @@
       '<figcaption>' + esc(m.name) + "</figcaption></figure>"
     ).join("");
     turn.appendChild(box);
-    scroll();
+    scrollToLatest();
   }
 
   function paintUsage() {
@@ -291,14 +567,14 @@
     if (!el) return;
     if (!lastUsage) { el.hidden = true; return; }
     const u = lastUsage;
-    const k = (n) => (n >= 1000 ? (n / 1000).toFixed(n >= 10000 ? 0 : 1) + "k" : String(n));
     el.hidden = false;
     // in / out / thinking, with the total as the title — the numbers agy
     // actually reports, not an estimate.
     // In/out only. The thinking count is real but it is the third number on a
     // row that also holds three chips, so it lives in the tooltip.
-    el.textContent = k(u.input_tokens || 0) + " in · " + k(u.output_tokens || 0) + " out";
+    el.textContent = kilo(u.input_tokens || 0) + " in · " + kilo(u.output_tokens || 0) + " out";
     el.title = "total " + (u.total_tokens || 0).toLocaleString() + " tokens" +
+      (u.cache_read_tokens ? " · " + u.cache_read_tokens.toLocaleString() + " more input read from cache" : "") +
       (u.thinking_tokens ? " · " + u.thinking_tokens.toLocaleString() + " thinking" : "");
   }
 
@@ -313,56 +589,137 @@
     // The button holds an SVG arrow — setting textContent would erase it. The
     // stop state is CSS only (.stop hides the arrow and draws a square).
     send.classList.toggle("stop", on);
-    send.title = on ? "Stop this turn (Esc)" : "Send";
-    send.setAttribute("aria-label", on ? "Stop this turn" : "Send message");
-    // Say what Enter will do NOW. Mid-turn it queues rather than sends, and
-    // nothing on screen was admitting that.
+    send.title = on ? "Stop current turn (Esc)" : "Send";
+    send.setAttribute("aria-label", on ? "Stop current turn" : "Send message");
     input.placeholder = on
-      ? "Queue a follow-up…  •  Esc to stop"
+      ? (queued.length ? "Queued (" + queued.length + " waiting)  •  Esc to stop" : "Queue a follow-up…  •  Esc to stop")
       : IDLE_PLACEHOLDER;
-    input.disabled = false; // stay typeable; Enter is gated on !busy
+    input.disabled = false; // stay typeable; Enter queues mid-turn
+  }
+
+  let pendingContext = [];
+
+  function pathBasename(p) {
+    return String(p || '').split(/[\\/]/).pop() || p;
+  }
+
+  function mergeCodeContext(item) {
+    if (!item) return;
+    const ranges = item.ranges || [];
+    if (!ranges.length) {
+      // Files and folders carry no ranges; add each once.
+      if (!pendingContext.some((c) => c.uri === item.uri && !(c.ranges || []).length)) {
+        pendingContext.push({ ...item, ranges: [] });
+      }
+      return;
+    }
+    const existing = pendingContext.find(
+      (c) => c.uri === item.uri && c.documentVersion === item.documentVersion && (c.ranges || []).length
+    );
+
+    if (!existing) {
+      pendingContext.push({
+        ...item,
+        ranges: [...item.ranges].sort((a, b) => a.startLine - b.startLine)
+      });
+      return;
+    }
+
+    for (const r of item.ranges) {
+      const duplicate = existing.ranges.some(
+        (curr) => curr.startLine === r.startLine && curr.endLine === r.endLine
+      );
+      if (!duplicate) {
+        existing.ranges.push(r);
+      }
+    }
+
+    existing.ranges.sort((a, b) => a.startLine - b.startLine);
   }
 
   function submit() {
     const text = input.value.trim();
 
-    // Slash commands are panel actions, not prompts, so they are handled
-    // BEFORE the busy check. With the old order, typing /model while an answer
-    // was streaming hit the stop branch instead: it cancelled the turn and left
-    // the command sitting in the box.
-    if (/^\/[a-z-]+$/i.test(text)) {
-      runSlash(text.toLowerCase());
+    // "/compact keep the API notes" carries an argument; other commands run
+    // only when typed bare, so "/goal ship it" still reaches agy as text.
+    const cmd = /^(\/[a-z-]+)(?:\s+([\s\S]*))?$/i.exec(text);
+    if (cmd && (!cmd[2] || ARG_COMMANDS.has(cmd[1].toLowerCase()))) {
+      runSlash(cmd[1].toLowerCase(), (cmd[2] || "").trim());
       return;
     }
 
-    if (!text) return;
+    if (!text && !pending.length && !pendingContext.length) return;
 
-    // Sending mid-turn used to cancel the turn, so a follow-up thought
-    // destroyed the answer it was following up on. agy cannot take input
-    // mid-run — "input-format" appears nowhere in its binary, and
-    // --prompt-interactive needs a PTY — so the honest version is to hold the
-    // message and send it the moment the turn lands. It continues the same
-    // conversation, so the agent still has the context.
     if (busy) {
-      // Do not queue the same line twice in a row. A hung turn invites
-      // mashing Enter, and six identical copies were turning into a run-on
-      // blob when the turn finally failed.
-      if (queued[queued.length - 1] !== text) {
-        queued.push(text);
-        paintQueue();
+      const last = queued[queued.length - 1];
+      if (last && last.text === text) {
+        // Same text again: keep one entry but not lose what was attached.
+        last.attachments = [...(last.attachments || []), ...pending];
+        last.contextItems = [...(last.contextItems || []), ...pendingContext];
+      } else {
+        queued.push({
+          id: Date.now(),
+          text,
+          attachments: [...pending],
+          contextItems: [...pendingContext],
+        });
       }
+      paintQueue();
+      pending = [];
+      pendingContext = [];
+      paintContextShelf();
       input.value = "";
       autosize();
+      setBusy(true);
       return;
     }
 
-    // An open menu would sit on top of the answer it is about to produce.
     closePicker();
-    const refs = pending.map((a) => "@" + a.path);
-    const bubble = addTurn("user", text);
+    const contextItems = [...pendingContext];
+    const refs = pending.map((a) => "@" + a.path).concat(
+      contextItems.filter((c) => !(c.ranges || []).length).map((c) => "@" + c.relativePath)
+    );
+
+    let sentText = text;
+    const hasSelections = contextItems.some((c) => (c.ranges || []).length);
+
+    if (hasSelections) {
+      let contextXml = "\n\n<code_context>\n";
+      for (const ctx of contextItems) {
+        for (const r of ctx.ranges) {
+          const dirtyTag = ctx.isDirty ? ' dirty="true"' : '';
+          contextXml += `<selection file="${esc(ctx.relativePath)}" lines="${r.startLine}-${r.endLine}" language="${esc(ctx.languageId)}"${dirtyTag}>\n${r.text}\n</selection>\n`;
+        }
+      }
+      contextXml += "</code_context>";
+      sentText = (text ? text : "Explain the attached code context.") + contextXml;
+    } else if (!text && contextItems.length) {
+      sentText = "Explain the attached code context.";
+    }
+
+    const displayText = text || "Explain the attached code context.";
+    const bubble = addTurn("user", displayText);
+
+    if (contextItems.length > 0) {
+      const turnCtx = document.createElement("div");
+      turnCtx.className = "turn-context";
+      let ctxHtml = '<div class="turn-context-label">Attached context</div>';
+      for (const c of contextItems) {
+        const lineStr = c.ranges.map(function(r) { return 'L' + r.startLine + '–' + r.endLine; }).join(', ');
+        const rangeDisplay = lineStr ? ' · ' + lineStr : '';
+        ctxHtml += (
+          '<div class="turn-context-file" data-open-file="' + esc(c.relativePath) + '">' +
+          '<span class="ctx-icon">📄</span>' +
+          '<span class="ctx-name">' + esc(c.relativePath) + '</span>' +
+          '<span class="ctx-range">' + esc(rangeDisplay) + '</span>' +
+          '</div>'
+        );
+      }
+      turnCtx.innerHTML = ctxHtml;
+      bubble.parentElement.appendChild(turnCtx);
+    }
+
     if (pending.length) {
-      // Show the thumbnails in the turn, so the transcript reflects what was
-      // actually sent rather than just the words.
       const strip = document.createElement("div");
       strip.className = "turnimgs";
       strip.innerHTML = pending.map((a) =>
@@ -370,12 +727,14 @@
       ).join("");
       bubble.parentElement.appendChild(strip);
     }
-    const sent = refs.length ? text + " " + refs.join(" ") : text;
+
+    const sent = refs.length ? sentText + " " + refs.join(" ") : sentText;
     pending = [];
-    paintTray();
+    pendingContext = [];
+    paintContextShelf();
     input.value = "";
     autosize();
-    // Placeholder assistant turn shows dots until the first chunk lands.
+
     toolRows = {};
     thinkingTurn = thinking();
     setBusy(true);
@@ -383,75 +742,269 @@
   }
 
   let thinkingTurn = null;
-  /* Pending attachments: {path, src, name}. They are referenced as @path when
-     the turn is sent, and their thumbnails are shown in the user's bubble so
-     the transcript matches what agy actually received. */
+  /* Pending attachments: {path, src, name}. */
   let pending = [];
-  /* Data URLs for images pasted but not yet confirmed by the host, in paste
-     order. Each 'pasted' reply claims the oldest one. */
+  /* Data URLs for images pasted but not yet confirmed by the host */
   let pendingPreview = [];
-  /* Messages typed while a turn was running, sent in order once it ends. */
+  /* Queued follow-up objects: { id, text, attachments, contextItems } */
   let queued = [];
-  /* Tool rows keyed by agy's step_index, so an ACTIVE row is upgraded in place
-     when its DONE/ERROR arrives instead of being appended twice. */
+  /* Tool rows keyed by agy's step_index */
   let toolRows = {};
   let lastUsage = null;
+  /* The newest model call of this chat, and the model it ran on. One call's
+     input is the context size; a turn's total adds up several calls. */
+  let lastCall = null, lastCallModel = null;
+  let quota = [];
 
   function paintQueue() {
     const el = document.getElementById("queue");
     if (!el) return;
     el.hidden = queued.length === 0;
-    el.innerHTML = queued.map((t, i) =>
-      '<div class="queueitem"><span class="qtext">' + esc(t) + "</span>" +
-      '<button class="qx" type="button" data-unqueue="' + i +
-      '" title="Remove">&times;</button></div>'
-    ).join("");
+    if (queued.length === 0) { el.innerHTML = ""; return; }
+
+    el.innerHTML =
+      '<div class="qhdr"><span>Queued follow-ups (' + queued.length + ')</span>' +
+      '<button class="qclear" type="button" data-act="clear-queue">Clear all</button></div>' +
+      queued.map((item, i) =>
+        '<div class="queueitem">' +
+        '<span class="qnum">#' + (i + 1) + '</span>' +
+        '<span class="qtext" title="' + esc(item.text) + '">' + esc(item.text) + '</span>' +
+        '<div class="qactions">' +
+        '<button class="qx edit" type="button" data-act="edit-queue" data-idx="' + i + '" title="Edit prompt">Edit</button>' +
+        '<button class="qx del" type="button" data-act="unqueue" data-idx="' + i + '" title="Remove">&times;</button>' +
+        '</div></div>'
+      ).join("");
   }
 
-  /* Hand the queue back to the composer rather than dropping it. Whatever
-     ended the turn, the words the user typed are still theirs. */
   function drainQueueToInput() {
     if (!queued.length) return;
-    const rest = queued.join("\n\n");
+    const texts = queued.map((q) => q.text).filter(Boolean);
+    const rest = texts.join("\n\n");
     input.value = input.value.trim() ? input.value.trim() + "\n\n" + rest : rest;
+    for (const q of queued) {
+      pending = pending.concat(q.attachments || []);
+      for (const c of q.contextItems || []) mergeCodeContext(c);
+    }
     queued = [];
     paintQueue();
+    paintContextShelf();
     autosize();
   }
 
-  /* Start the next queued message, if the turn ended cleanly. */
   function sendNextQueued() {
     if (!queued.length || busy) return;
     const next = queued.shift();
     paintQueue();
-    input.value = next;
-    autosize();
+    // Whatever is staged now belongs to the next message, not this queued one.
+    const draft = { text: input.value, pending, pendingContext };
+    pending = next.attachments || [];
+    pendingContext = next.contextItems || [];
+    input.value = next.text;
     submit();
+    pending = draft.pending;
+    pendingContext = draft.pendingContext;
+    input.value = draft.text;
+    paintContextShelf();
+    autosize();
   }
 
-  function paintTray() {
-    const tray = document.getElementById("tray");
-    if (!tray) return;
-    tray.hidden = pending.length === 0;
-    tray.innerHTML = pending.map((a, i) =>
-      '<span class="chipimg" title="' + esc(a.path) + '">' +
-      (a.src ? '<img src="' + esc(a.src) + '" alt="">' : "") +
-      '<span class="chipname">' + esc(a.name) + "</span>" +
-      '<button class="chipx" type="button" data-drop="' + i + '">&times;</button></span>'
-    ).join("");
+  const MAX_VISIBLE_CONTEXT = 3;
+  let contextShelfExpanded = false;
+
+  function formatFileSize(bytes) {
+    if (!bytes) return '';
+    if (bytes < 1024) return bytes + ' B';
+    if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
+    return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
+  }
+
+  function contextMeta(item) {
+    const kind = item.kind || (item.ranges && item.ranges.length ? 'selection' : 'file');
+    if (kind === 'folder') return 'Folder' + (item.fileCount ? ' · ' + item.fileCount + ' files' : '');
+    if (kind === 'file' && (!item.ranges || !item.ranges.length)) return 'File' + (item.sizeBytes ? ' · ' + formatFileSize(item.sizeBytes) : '');
+
+    const ranges = item.ranges || [];
+    if (ranges.length === 0) return 'File';
+    if (ranges.length === 1) {
+      const r = ranges[0];
+      const lines = r.endLine - r.startLine + 1;
+      return 'Selection · L' + r.startLine + '–' + r.endLine + ' · ' + lines + (lines === 1 ? ' line' : ' lines');
+    }
+    const lineStr = ranges.map(function(r) { return 'L' + r.startLine + '–' + r.endLine; }).join(', ');
+    return lineStr + ' · ' + ranges.length + ' selections';
+  }
+
+  function contextItemHTML(item, idx) {
+    const name = pathBasename(item.relativePath || '');
+    const meta = contextMeta(item);
+    const kind = item.kind || 'selection';
+    const dirtyDot = item.isDirty ? ' <span class="dirty-dot" title="Unsaved edits">● Unsaved</span>' : '';
+    const icon = kind === 'folder' ? '📁' : kind === 'image' ? '🖼' : '📄';
+
+    return (
+      '<div class="context-item" data-context-idx="' + idx + '" tabindex="0">' +
+        '<span class="context-icon" aria-hidden="true">' + icon + '</span>' +
+        '<button class="context-details" type="button" aria-expanded="false" aria-label="Preview ' + esc(name) + '" data-preview-ctx="' + idx + '">' +
+          '<span class="context-title">' + esc(name) + '</span>' +
+          '<span class="context-meta">' + meta + dirtyDot + '</span>' +
+        '</button>' +
+        '<button class="context-open" type="button" title="Open in editor" aria-label="Open ' + esc(name) + ' in editor" data-open-file="' + esc(item.relativePath || '') + '">👁</button>' +
+        '<button class="context-remove" type="button" title="Remove context" aria-label="Remove ' + esc(name) + ' from context" data-drop-context="' + idx + '">×</button>' +
+      '</div>'
+    );
+  }
+
+  function paintContextShelf() {
+    const shelf = document.getElementById("contextShelf");
+    if (!shelf) return;
+
+    const allItems = pendingContext.length + pending.length;
+    shelf.hidden = allItems === 0;
+    if (allItems === 0) { shelf.innerHTML = ''; return; }
+
+    let html = '';
+
+    // Context items (code selections, files, folders)
+    const visibleLimit = contextShelfExpanded ? pendingContext.length : Math.min(pendingContext.length, MAX_VISIBLE_CONTEXT);
+    for (let i = 0; i < visibleLimit; i++) {
+      html += contextItemHTML(pendingContext[i], i);
+    }
+
+    // Overflow button
+    const hidden = pendingContext.length - visibleLimit;
+    if (hidden > 0) {
+      html += '<button class="context-overflow" type="button" data-act="expand-shelf">+ ' + hidden + ' more context ' + (hidden === 1 ? 'item' : 'items') + '</button>';
+    }
+
+    // Image attachments
+    for (let i = 0; i < pending.length; i++) {
+      const a = pending[i];
+      html += (
+        '<div class="context-item context-item-image" tabindex="0">' +
+          (a.src ? '<img class="context-thumb" src="' + esc(a.src) + '" alt="">' : '<span class="context-icon">🖼</span>') +
+          '<button class="context-details" type="button">' +
+            '<span class="context-title">' + esc(a.name) + '</span>' +
+            '<span class="context-meta">Image</span>' +
+          '</button>' +
+          '<button class="context-remove" type="button" title="Remove" data-drop="' + i + '">×</button>' +
+        '</div>'
+      );
+    }
+
+    shelf.innerHTML = html;
   }
 
   document.addEventListener("click", (e) => {
-    const q = e.target.closest("[data-unqueue]");
-    if (q) {
-      queued.splice(parseInt(q.dataset.unqueue, 10), 1);
+    const switchBtn = e.target.closest('[data-act="switch-model"]');
+    if (switchBtn) {
+      const value = switchBtn.dataset.model || "";
+      currentModel = value;
+      vscode.postMessage({ type: "setModel", model: value, models: models });
+      updateModelButtonBadge();
+      renderFallbackBanner();
+      return;
+    }
+    if (e.target.closest('[data-act="choose-model"]')) {
+      openModelPicker();
+      return;
+    }
+    const clearBtn = e.target.closest('[data-act="clear-queue"]');
+    if (clearBtn) {
+      queued = [];
       paintQueue();
+      if (busy) setBusy(true);
+      return;
+    }
+    const editBtn = e.target.closest('[data-act="edit-queue"]');
+    if (editBtn) {
+      const idx = parseInt(editBtn.dataset.idx, 10);
+      const item = queued.splice(idx, 1)[0];
+      if (item) {
+        input.value = item.text;
+        if (item.attachments) pending = item.attachments;
+        if (item.contextItems) pendingContext = item.contextItems;
+        paintContextShelf();
+        autosize();
+        input.focus();
+      }
+      paintQueue();
+      if (busy) setBusy(true);
+      return;
+    }
+    const unq = e.target.closest('[data-act="unqueue"]');
+    if (unq) {
+      const idx = parseInt(unq.dataset.idx, 10);
+      queued.splice(idx, 1);
+      paintQueue();
+      if (busy) setBusy(true);
+      return;
+    }
+    const dropCtx = e.target.closest("[data-drop-context]");
+    if (dropCtx) {
+      pendingContext.splice(parseInt(dropCtx.dataset.dropContext, 10), 1);
+      contextShelfExpanded = false;
+      paintContextShelf();
+      return;
+    }
+    const expandShelf = e.target.closest('[data-act="expand-shelf"]');
+    if (expandShelf) {
+      contextShelfExpanded = true;
+      paintContextShelf();
+      return;
+    }
+    const previewBtn = e.target.closest('[data-preview-ctx]');
+    if (previewBtn) {
+      const idx = parseInt(previewBtn.dataset.previewCtx, 10);
+      const item = pendingContext[idx];
+      if (!item) return;
+      const expanded = previewBtn.getAttribute('aria-expanded') === 'true';
+      const card = previewBtn.closest('.context-item');
+      if (expanded) {
+        const prev = card.querySelector('.context-preview');
+        const acts = card.querySelector('.context-preview-actions');
+        if (prev) prev.remove();
+        if (acts) acts.remove();
+        previewBtn.setAttribute('aria-expanded', 'false');
+      } else {
+        const code = (item.ranges || []).map(function(r) { return r.text; }).join('\n…\n');
+        if (!code) { vscode.postMessage({ type: 'openFile', path: item.relativePath }); return; }
+        const pre = document.createElement('pre');
+        pre.className = 'context-preview';
+        pre.textContent = code;
+        card.appendChild(pre);
+        const acts = document.createElement('div');
+        acts.className = 'context-preview-actions';
+        acts.innerHTML = '<button type="button" data-open-file="' + esc(item.relativePath) + '">Open in editor</button><button type="button" data-drop-context="' + idx + '">Remove</button>';
+        card.appendChild(acts);
+        previewBtn.setAttribute('aria-expanded', 'true');
+      }
+      return;
+    }
+    const openFile = e.target.closest("[data-open-file]");
+    if (openFile) {
+      vscode.postMessage({ type: "openFile", path: openFile.dataset.openFile });
       return;
     }
     const x = e.target.closest("[data-drop]");
     if (!x) return;
     pending.splice(parseInt(x.dataset.drop, 10), 1);
-    paintTray();
+    paintContextShelf();
+  });
+
+  document.addEventListener("keydown", function(e) {
+    const focused = document.activeElement;
+    if (!focused || !focused.closest('.context-item')) return;
+    if (e.key === 'Delete' || e.key === 'Backspace') {
+      const card = focused.closest('.context-item');
+      const idx = card ? parseInt(card.dataset.contextIdx, 10) : -1;
+      if (idx >= 0 && idx < pendingContext.length) {
+        e.preventDefault();
+        pendingContext.splice(idx, 1);
+        contextShelfExpanded = false;
+        paintContextShelf();
+        input.focus();
+      }
+    }
   });
 
   /* The button is the stop control mid-turn. Enter queues; only pressing the
@@ -548,12 +1101,22 @@
     const msg = event.data || {};
     switch (msg.type) {
       case "installing": {
+        connState = "installing";
+        connDetail = msg.text || "Installing Antigravity CLI in terminal…";
+        if (!log.querySelector(".turn")) showEmpty();
+        break;
+      }
+      case "installDetected": {
         connState = "connecting";
-        connDetail = msg.text || "";
-        if (!log.querySelector(".turn")) {
-          log.innerHTML = '<div class="empty"><b>Antigravity</b><br>' +
-            '<div class="empty-conn">' + esc(msg.text || "Installing…") + "</div></div>";
-        }
+        connDetail = "Antigravity CLI installed! Connecting…";
+        if (!log.querySelector(".turn")) showEmpty();
+        break;
+      }
+      case "installPending": {
+        connState = "bad";
+        connNotFound = true;
+        connDetail = msg.text || "Installation has not been detected yet. Check the terminal for details.";
+        if (!log.querySelector(".turn")) showEmpty();
         break;
       }
       case "toolsNotice": {
@@ -564,7 +1127,29 @@
         n.className = "tools-notice";
         n.textContent = msg.text || "";
         log.appendChild(n);
-        scroll();
+        scrollToLatest();
+        break;
+      }
+      case "note": {
+        // A panel command's answer (/export, /rename, /changelog…). Not a turn:
+        // nothing was sent to agy.
+        clearEmpty();
+        const n = document.createElement("div");
+        n.className = "tools-notice note";
+        if (msg.markdown) n.innerHTML = window.AgyMarkdown.render(msg.text || "");
+        else n.textContent = msg.text || "";
+        log.appendChild(n);
+        scrollToLatest();
+        break;
+      }
+      case "compacted": {
+        const d = document.createElement("div");
+        d.className = "compact-divider";
+        d.textContent = "Conversation compacted · the next message continues from this summary";
+        log.appendChild(d);
+        lastUsage = lastCall = null;
+        paintUsage();
+        scrollToLatest();
         break;
       }
       case "toolsDenied": {
@@ -624,7 +1209,7 @@
               "full history; keep asking.";
           log.appendChild(note);
         }
-        scroll();
+        scrollToLatest();
         break;
       }
       case "media":
@@ -655,11 +1240,27 @@
         if (!log.querySelector(".turn")) showEmpty();
         break;
       case "models":
-        models = msg.models || [];
+        // A message without a `models` field carries only availability or a new
+        // selection. Overwriting the list on those emptied the menu.
+        if (Array.isArray(msg.models)) {
+          models = msg.models;
+          modelLabels = msg.modelLabels || {};
+          modelsReason = msg.reason || "";
+        }
         currentModel = msg.current || "";
-        if (modelBtn) modelBtn.textContent = shortModel(currentModel);
+        if (msg.availability) {
+          for (const [k, v] of Object.entries(msg.availability)) {
+            availabilityByModel.set(k, v);
+          }
+          startQuotaCountdown();
+        }
+        applyQuotaReset();
         if (msg.show !== false && document.activeElement === modelBtn) { /* no-op */ }
-        if (msg.open) openPicker("Model", modelRows());
+        if (msg.open) {
+          const dismissed = modelsDismissed;
+          modelsAwaited = modelsDismissed = false;
+          if (!dismissed) openPicker("Model", modelRows(), "model");
+        }
         break;
       case "modes":
         currentMode = msg.mode || "";
@@ -727,33 +1328,38 @@
           on: s.id === msg.current,
         })));
         break;
+      case "slashCatalog":
+        if (msg.commands && msg.commands.length) {
+          cachedCommands = msg.commands;
+        }
+        break;
       case "slash":
-        if (picker) picker.dataset.kind = "slash";
-        openPicker("Commands", (msg.commands || []).map((c) => {
-          const row = {
-            act: "slash", value: c.name, name: c.name,
-            meta: c.description, tui: c.target === "session",
-          };
-          // A setting you can see is a setting you can change here. Sending
-          // these two to their own panel meant reading "— slider" and then
-          // hunting for the slider.
-          if (c.name === "/effort") {
-            row.act = "noop"; row.control = effortSliderHtml(); row.controlKind = "effort";
-            row.meta = "Reasoning effort";
-          } else if (c.name === "/sandbox") {
-            row.act = "noop"; row.control = toggleHtml("sandbox", currentSandbox);
-            row.controlKind = "sandbox"; row.meta = "Sandboxed terminal access";
-          }
-          return row;
-        }));
+        if (msg.requestId != null && Number(msg.requestId) !== slashRequestId) {
+          break;
+        }
+        // Only the unfiltered catalog is worth keeping. Caching the answer to
+        // "/mo" left every later menu with just the commands matching it.
+        if (msg.commands && msg.commands.length && /^\/?$/.test(String(msg.query || "").trim())) {
+          cachedCommands = msg.commands;
+        }
+        // An answer to a menu that has since closed must not reopen it.
+        if (msg.requestId != null && (picker.hidden || picker.dataset.kind !== "slash")) break;
+        openPicker("Commands", renderSlashRows(msg.commands || []), "slash");
+        break;
+      case "addCodeContext":
+        if (msg.item) {
+          mergeCodeContext(msg.item);
+          paintContextShelf();
+          input.focus();
+        }
         break;
       case "pasted":
         pending.push({
           path: msg.path,
-          src: pendingPreview.shift() || msg.src || "",
+          src: msg.src || pendingPreview.shift() || "",
           name: msg.name,
         });
-        paintTray();
+        paintContextShelf();
         input.focus();
         break;
       case "pasteFailed":
@@ -766,12 +1372,10 @@
         autosize();
         break;
       case "resumed":
-        // A new or resumed conversation is a different context; carrying a
-        // queue across would deliver it to the wrong one.
         queued = [];
         paintQueue();
         toolRows = {};
-        lastUsage = null;
+        lastUsage = lastCall = null;
         paintUsage();
         log.innerHTML = "";
         showEmpty();
@@ -783,13 +1387,33 @@
         setBusy(true);
         break;
       case "tool":
-        // A tool row means the thinking placeholder has served its purpose.
-        if (thinkingTurn) { stopElapsed(); thinkingTurn.remove(); thinkingTurn = null; }
         toolRow(msg);
+        {
+          const isToolActive = String(msg.state || "").toLowerCase() === "active";
+          if (isToolActive) {
+            // Not stopElapsed(): that also cleared the tool timer toolRow just started.
+            if (thinkingTurn) { stopThinkingTimers(); thinkingTurn.remove(); thinkingTurn = null; }
+          } else {
+            if (busy && !live && !thinkingTurn) {
+              thinkingTurn = thinking();
+            } else if (thinkingTurn) {
+              log.appendChild(thinkingTurn);
+              scrollToLatest();
+            }
+          }
+        }
         break;
       case "usage":
         lastUsage = msg.usage;
+        if (!msg.final && inputOf(msg.usage).all) { lastCall = msg.usage; lastCallModel = modelKey(); }
         paintUsage();
+        refreshUsageMenu();
+        break;
+      case "quota":
+        quota = Array.isArray(msg.groups) ? msg.groups : [];
+        applyQuotaReset();
+        paintQuota();
+        refreshUsageMenu();
         break;
       case "init":
         break;
@@ -800,6 +1424,7 @@
           if (thinkingTurn) { stopElapsed(); thinkingTurn.remove(); thinkingTurn = null; }
           const b = addTurn("assistant", "");
           b.innerHTML = window.AgyMarkdown.render(msg.text);
+          b.parentElement.dataset.raw = msg.text;
           addCopyAction(b, msg.text);
         }
         break;
@@ -827,10 +1452,10 @@
         if (!renderTimer) {
           renderTimer = setTimeout(() => {
             renderTimer = null;
-            if (live) { live.innerHTML = window.AgyMarkdown.render(liveRaw); scroll(); }
+            if (live) { live.innerHTML = window.AgyMarkdown.render(liveRaw); scrollToLatest(); }
           }, 90);
         }
-        scroll();
+        scrollToLatest();
         break;
       case "error":
         stopElapsed();
@@ -840,12 +1465,7 @@
         }
         if (live) live.classList.remove("streaming");
         live = null;
-        // The host does follow every error with a 'done' today, but the panel
-        // should not depend on that ordering: an error arriving alone left the
-        // composer stuck in its stop state, with Enter still queueing.
         setBusy(false);
-        // Do NOT chain the queue onto a failed run: "agy exited with code 1"
-        // would then repeat once per queued message. Hand them back instead.
         drainQueueToInput();
         {
           const b = addTurn("error", msg.text || "Something went wrong.");
@@ -864,28 +1484,14 @@
         if (renderTimer) { clearTimeout(renderTimer); renderTimer = null; }
         if (live && liveRaw) {
           live.innerHTML = window.AgyMarkdown.render(liveRaw);
-          // Copy the raw markdown, not the rendered text: pasting an answer
-          // elsewhere should keep its code fences and lists.
+          live.parentElement.dataset.raw = liveRaw;
           addCopyAction(live, liveRaw);
-            // In Plan mode the answer IS a plan, so offer plan actions the
-            // way Claude Code gates one. agy prints the plan and stops, with
-            // no approve signal to send, so these run on real primitives:
-            // Accept switches to build mode and continues the same
-            // conversation, which already holds the plan.
-            if (currentMode === "plan" && !msg.stopped) {
-              addPlanActions(live, liveRaw);
-            }
+          if (currentMode === "plan" && !msg.stopped) {
+            addPlanActions(live, liveRaw);
+          }
         }
         liveRaw = "";
         stopElapsed();
-        // Stop posts 'done' as well, so an explicit cancel would otherwise
-        // fire off the queue the user just interrupted. Drain only a turn that
-        // ended on its own; a stop hands the words back.
-        if (msg.stopped) {
-          drainQueueToInput();
-        } else {
-          setTimeout(sendNextQueued, 0);
-        }
         if (thinkingTurn) {
           thinkingTurn.remove();
           thinkingTurn = null;
@@ -893,11 +1499,103 @@
         if (live) live.classList.remove("streaming");
         live = null;
         setBusy(false);
+        if (msg.stopped) {
+          drainQueueToInput();
+        } else {
+          setTimeout(sendNextQueued, 0);
+        }
         break;
     }
   });
 
   /* ---------- picker: models, history, slash commands ---------- */
+
+  const SLASH_ICONS = {
+    "/model": '<svg viewBox="0 0 16 16" class="pickico" aria-hidden="true"><path d="M8 2l5 3v6l-5 3-5-3V5l5-3z" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>',
+    "/clear": '<svg viewBox="0 0 16 16" class="pickico" aria-hidden="true"><path d="M3 4h10M6 4V2.5h4V4M5 4v9.5h6V4" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>',
+    "/help": '<svg viewBox="0 0 16 16" class="pickico" aria-hidden="true"><path d="M8 1.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13zM6.5 6a1.5 1.5 0 1 1 3 0c0 1-1.5 1.5-1.5 2.5M8 11.5h.01" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>',
+    "/skills": '<svg viewBox="0 0 16 16" class="pickico" aria-hidden="true"><path d="M3 3h10v10H3z" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M6 6h4M6 9h4" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>',
+    "/mcp": '<svg viewBox="0 0 16 16" class="pickico" aria-hidden="true"><path d="M2.5 4.5h11v7h-11zM5.5 8h5" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>',
+    "/add-dir": '<svg viewBox="0 0 16 16" class="pickico" aria-hidden="true"><path d="M2.5 4.5h4l1.5 2h5.5v6h-11z" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>',
+    "/resume": '<svg viewBox="0 0 16 16" class="pickico" aria-hidden="true"><path d="M3 8a5 5 0 1 0 1.5-3.5M3 4.5V8h3.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>',
+    "/diff": '<svg viewBox="0 0 16 16" class="pickico" aria-hidden="true"><path d="M6 3v10M10 3v10M3 6h10M3 10h10" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>',
+    "/copy": '<svg viewBox="0 0 16 16" class="pickico" aria-hidden="true"><rect x="5" y="5" width="8" height="8" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M11 3H4a1.5 1.5 0 0 0-1.5 1.5v7" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>',
+  };
+
+  const DEFAULT_SLASH_COMMANDS = [
+    { name: "/model", description: "Set the active model", target: "native" },
+    { name: "/effort", description: "Reasoning effort", target: "native" },
+    { name: "/compact", description: "Summarize the conversation and continue from the summary", target: "native" },
+    { name: "/clear", description: "Clear conversation and start a new one", target: "native" },
+    { name: "/resume", description: "Browse and resume past conversations", target: "native" },
+    { name: "/init", description: "Create or improve AGENTS.md for this codebase", target: "native" },
+    { name: "/memory", description: "Open AGENTS.md / GEMINI.md", target: "native" },
+    { name: "/review", description: "Review uncommitted changes", target: "native" },
+    { name: "/context", description: "Show token usage of the last turn", target: "native" },
+    { name: "/export", description: "Save the conversation as Markdown", target: "native" },
+    { name: "/copy", description: "Copy the last response to clipboard", target: "native" },
+    { name: "/rename", description: "Rename the current conversation", target: "native" },
+    { name: "/mcp", description: "MCP servers agy will connect to", target: "native" },
+    { name: "/skills", description: "List installed skills", target: "native" },
+    { name: "/agents", description: "List custom agents", target: "native" },
+    { name: "/add-dir", description: "Show workspace folders in scope", target: "native" },
+    { name: "/config", description: "Open Antigravity settings", target: "native" },
+    { name: "/permissions", description: "Open agy permission settings", target: "native" },
+    { name: "/changelog", description: "Show agy release notes", target: "native" },
+    { name: "/sandbox", description: "Sandboxed terminal access", target: "native" },
+    { name: "/help", description: "Show available commands", target: "native" },
+    { name: "/diff", description: "View uncommitted changes and per-turn diffs", target: "session" },
+    { name: "/planning", description: "Plan before executing — for complex tasks", target: "session" },
+    { name: "/usage", description: "Show quota left, context size and cache use", target: "native" },
+    { name: "/artifact", description: "View and review artifacts", target: "session" },
+    { name: "/btw", description: "Ask a side question without interrupting", target: "session" },
+    { name: "/credits", description: "Show remaining credits", target: "session" },
+    { name: "/exit", description: "Exit the session", target: "session" },
+    { name: "/fast", description: "Execute tasks directly — faster", target: "session" },
+    { name: "/feedback", description: "Submit feedback", target: "session" },
+    { name: "/fork", description: "Branch the conversation", target: "session" },
+    { name: "/goal", description: "Run until specified goal is finished", target: "session" },
+    { name: "/grill-me", description: "Interview me to align on a plan", target: "session" },
+    { name: "/hooks", description: "Manage hook configurations", target: "session" },
+    { name: "/keybindings", description: "Set custom keybindings", target: "session" },
+    { name: "/logout", description: "Log out and clear saved credentials", target: "session" },
+    { name: "/open", description: "Open a file or view edited files", target: "session" },
+    { name: "/rewind", description: "Rewind to a previous message", target: "session" },
+    { name: "/schedule", description: "Run an instruction on a schedule", target: "session" },
+    { name: "/statusline", description: "Toggle or configure statusline", target: "session" },
+    { name: "/tasks", description: "View background tasks", target: "session" },
+    { name: "/title", description: "Toggle custom terminal window title", target: "session" }
+  ];
+  /* Commands that take text after the name, like Claude Code's /compact. */
+  const ARG_COMMANDS = new Set(["/compact", "/review"]);
+  let cachedCommands = [];
+
+  function renderSlashRows(cmds) {
+    return (cmds || []).map((c) => {
+      const row = {
+        act: "slash",
+        value: c.name,
+        name: c.name,
+        icon: SLASH_ICONS[c.name] || '<svg viewBox="0 0 16 16" class="pickico" aria-hidden="true"><path d="M5 12l6-8M4 5h2M10 11h2" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>',
+        meta: c.description,
+        tui: c.target === "session",
+      };
+      if (c.name === "/effort") {
+        row.act = "noop"; row.control = effortSliderHtml(); row.controlKind = "effort";
+        row.meta = effortText() || "Reasoning effort";
+      } else if (c.name === "/sandbox") {
+        row.act = "noop"; row.control = toggleHtml("sandbox", currentSandbox);
+        row.controlKind = "sandbox"; row.meta = "Sandboxed terminal access";
+      }
+      return row;
+    });
+  }
+
+  function openSlashMenu() {
+    const list = cachedCommands.length ? cachedCommands : DEFAULT_SLASH_COMMANDS;
+    openPicker("Commands", renderSlashRows(list), "slash");
+    vscode.postMessage({ type: "listSlash", query: "/" });
+  }
 
   const picker = document.getElementById("picker");
   const pickerTop = document.getElementById("pickerTop");
@@ -920,11 +1618,16 @@
     // On the control that opened it: that button toggles, and closing here
     // first would make it reopen immediately.
     if (e.target.closest(
-      "#plusBtn, #slashBtn, #modelBtn, #modeBtn, #effortBtn, #historyBtn, #newBtn"
+      "#plusBtn, #slashBtn, #quotaBtn, #modelBtn, #modeBtn, #effortBtn, #historyBtn, #newBtn"
     )) { return; }
     closePicker();
   }, true);
   let models = [];
+  /* agy's own display names, keyed by model id. Empty for older agy builds,
+     which printed ids alone — describeModel() covers that case. */
+  let modelLabels = {};
+  /* Why the list is empty, in agy's words, when it is. */
+  let modelsReason = "";
   let currentModel = "";
   const modeBtn = document.getElementById("modeBtn");
   let currentMode = "";
@@ -956,9 +1659,11 @@
   /* "model" as a label read like a placeholder bug. Empty means the CLI's own
      default, so say that; otherwise trim the vendor prefix that makes every
      name look identical in a narrow chip. */
+  /* agy names its own models; use that name. The slug fallback is for agy
+     builds that print ids alone. */
   function shortModel(m) {
     if (!m) return "Default";
-    return m.replace(/^gemini-/, "").replace(/^claude-/, "");
+    return familyLabel(m, splitModel(m).level);
   }
 
   function paintMode() {
@@ -973,15 +1678,23 @@
      the current value readable at a glance and opens the slider in one click,
      the same contract the model and mode chips already have. */
   function paintEffort() {
+    // The model chip carries the level ("Gemini 3.1 Pro High"), as Claude's does.
+    updateModelButtonBadge();
     const btn = document.getElementById("effortBtn");
     if (!btn) return;
     const t = document.getElementById("effortText");
-    if (t) t.textContent = EFFORT_LABEL[currentEffort] || "Default";
+    if (t) t.textContent = effortText() || "Default";
     // The gauge fills to the level, so the setting reads without the word.
-    btn.dataset.level = String(Math.max(0, EFFORT_STEPS.indexOf(currentEffort)));
+    const lvl = EFFORT_ORDER.indexOf(effortNow());
+    btn.dataset.level = String(lvl < 0 ? 0 : Math.min(3, lvl + 1));
   }
 
+  /* `agy models` answers about a second after the menu opens. Remember a menu
+     closed in the meantime, or the late reply pops it open again. */
+  let modelsAwaited = false, modelsDismissed = false;
+
   function closePicker() {
+    if (modelsAwaited && picker && !picker.hidden) modelsDismissed = true;
     for (const el of [picker, pickerTop]) {
       if (el) { el.hidden = true; el.innerHTML = ""; }
     }
@@ -994,10 +1707,37 @@
     return kind === "past" ? (pickerTop || picker) : picker;
   }
 
+  /* Update a menu in place. Rebuilding it replaced the very elements that were
+     animating, hovered or focused: switches snapped instead of sliding, and the
+     quota countdown reset the menu every second. */
+  function morph(from, to) {
+    if (from.isEqualNode(to)) return;
+    if (from.nodeType !== to.nodeType || from.nodeName !== to.nodeName) { from.replaceWith(to); return; }
+    if (from.nodeType !== 1) { from.nodeValue = to.nodeValue; return; }
+    if (from.classList.contains("pressed")) return;   // a slider under the pointer
+    for (const a of [...from.attributes]) if (!to.hasAttribute(a.name)) from.removeAttribute(a.name);
+    for (const a of [...to.attributes]) if (from.getAttribute(a.name) !== a.value) from.setAttribute(a.name, a.value);
+    const a = [...from.childNodes], b = [...to.childNodes];
+    if (a.length !== b.length) { from.replaceChildren(...b); return; }
+    a.forEach((n, i) => morph(n, b[i]));
+  }
+
+  function morphHtml(el, html) {
+    const next = el.cloneNode(false);
+    next.innerHTML = html;
+    morph(el, next);
+  }
+
   function openPicker(title, rows, kind, hint) {
     const k = kind || title.toLowerCase().split(" ")[0];
     const target = anchorFor(k);
     if (!target) return;
+    if (k === "model") hint = switchCost();
+    if (k === "model" && rows.length && !target.hidden && target.dataset.kind === k) {
+      morphHtml(target, '<div class="picker-head">' + esc(title) +
+        (hint ? '<span class="picker-hint">' + esc(hint) + "</span>" : "") + "</div>" + rowsHtml(rows));
+      return;
+    }
     closePicker();               // only one menu open at a time
     const picker = target;       // shadow: the rest of this function is generic
     picker.dataset.kind = k;
@@ -1011,26 +1751,45 @@
     picker.innerHTML =
       '<div class="picker-head">' + esc(title) +
       (hint ? '<span class="picker-hint">' + esc(hint) + "</span>" : "") + "</div>" +
-      rows.map(function (r) {
-        return (
-          '<button class="pick' + (r.on ? " on" : "") + '" type="button" data-act="' +
-          esc(r.act) + '" data-value="' + esc(r.value) + '">' +
-          // r.icon is our own SVG constant, never model or file data, so it is
-          // the one field inserted without escaping.
-          (r.icon || "") +
-          '<span class="name">' + esc(r.name) + "</span>" +
-          '<span class="meta">' + esc(r.meta || "") + "</span>" +
-          (r.tui ? '<span class="tui">TUI only</span>' : "") +
-          // r.control is our own markup too, and it sits at the right edge so
-          // the row reads "what it is ... what it is set to".
-          (r.control
-            ? '<span class="rowcontrol" data-control="' + esc(r.controlKind || "") + '">' +
-              r.control + "</span>"
-            : "") +
-          "</button>"
-        );
-      }).join("");
+      rowsHtml(rows);
     picker.hidden = false;
+  }
+
+  function rowHtml(r) {
+    return (
+      '<button class="pick' + (r.on ? " on" : "") + (r.cmd ? " cmd" : "") + '" type="button" data-act="' +
+      esc(r.act) + '" data-value="' + esc(r.value) + '">' +
+      // r.icon is our own SVG constant, never model or file data, so it is
+      // the one field inserted without escaping.
+      (r.icon || "") +
+      '<span class="name">' + esc(r.name) + "</span>" +
+      '<span class="meta">' + esc(r.meta || "") + "</span>" +
+      (r.tui ? '<span class="tui">TUI only</span>' : "") +
+      // r.control is our own markup too, and it sits at the right edge so
+      // the row reads "what it is ... what it is set to".
+      (r.control
+        ? '<span class="rowcontrol" data-control="' + esc(r.controlKind || "") + '">' +
+          r.control + "</span>"
+        : "") +
+      "</button>"
+    );
+  }
+
+  /* Rows may carry a `section`; a new one opens with a label, the way Claude
+     Code groups its action menu. An empty section is a plain divider. */
+  function rowsHtml(rows) {
+    let sec;
+    let html = "";
+    for (const r of rows) {
+      if (r.section != null && r.section !== sec) {
+        sec = r.section;
+        html += sec
+          ? '<div class="picker-sec">' + esc(sec) + "</div>"
+          : '<div class="picker-sep"></div>';
+      }
+      html += rowHtml(r);
+    }
+    return html;
   }
 
   /* Some choices are a position on a scale or an on/off, not a list. Rendering
@@ -1047,28 +1806,139 @@
     target.hidden = false;
   }
 
-  const EFFORT_STEPS = ["", "low", "medium", "high"];
-  const EFFORT_LABEL = { "": "Default", low: "Low", medium: "Medium", high: "High" };
+  /* ---------- model families and effort ----------
+     agy lists one id per effort level (gemini-3.1-pro-low, gemini-3.1-pro-high).
+     Claude Code shows one row per model and an effort slider, so do the same:
+     the family is the id minus its level, and the slider walks that family's
+     levels by switching the id. Default takes --effort instead: when agy lists
+     a single leveled model that is the default, so offer its levels; otherwise
+     stay on Low/Medium/High, which every default so far has accepted. A model
+     with one fixed level gets a slider it cannot move. */
+  const EFFORT_ORDER = ["low", "medium", "high", "xhigh", "max"];
+  const EFFORT_LABEL = { "": "Default", low: "Low", medium: "Medium", high: "High", xhigh: "Extra high", max: "Max" };
+
+  function splitModel(id) {
+    const m = /^(.*)-(low|medium|high|xhigh|max)$/i.exec(id || "");
+    return m ? { family: m[1], level: m[2].toLowerCase() } : { family: id || "", level: "" };
+  }
+
+  function familyLabel(id, level) {
+    const label = modelLabels[id];
+    if (label) {
+      return level ? label.replace(/\s*\((low|medium|high|xhigh|max|extra high)\)\s*$/i, "") : label;
+    }
+    return describeModel(id).split(" · ")[0] || id;
+  }
+
+  /* [{ family, label, levels, ids: { level: id } }] in agy's own order. */
+  function modelFamilies() {
+    const out = [];
+    const byKey = {};
+    for (const id of models) {
+      const { family, level } = splitModel(id);
+      let f = byKey[family];
+      if (!f) {
+        f = byKey[family] = { family, label: familyLabel(id, level), levels: [], ids: {} };
+        out.push(f);
+      }
+      if (level) { if (!f.ids[level]) f.levels.push(level); f.ids[level] = id; }
+      else f.ids[""] = id;
+    }
+    for (const f of out) {
+      f.levels.sort((a, b) => EFFORT_ORDER.indexOf(a) - EFFORT_ORDER.indexOf(b));
+    }
+    return out;
+  }
+
+  function familyOf(id) {
+    if (!id) return null;
+    const key = splitModel(id).family;
+    return modelFamilies().find((f) => f.family === key) || null;
+  }
+
+  /* Mirrors modelEncodesEffort on the host: these never get --effort. */
+  function modelOwnsEffort(id) {
+    return /-(low|medium|high|xhigh|max|thinking)$/i.test(id) || /^(claude|gpt)-/i.test(id);
+  }
+
+  function familyMode() {
+    const f = familyOf(currentModel);
+    return f && f.levels.length > 1 ? f : null;
+  }
+
+  function defaultSteps() {
+    const leveled = modelFamilies().filter((f) => f.levels.length > 1);
+    return [""].concat(leveled.length === 1 ? leveled[0].levels : ["low", "medium", "high"]);
+  }
+
+  /* The stops the slider walks, or null when the model fixes its own level. */
+  function effortSteps() {
+    if (familyMode()) return familyMode().levels;
+    if (!currentModel || !modelOwnsEffort(currentModel)) return defaultSteps();
+    return null;
+  }
+
+  function effortNow() {
+    if (familyMode()) return splitModel(currentModel).level;
+    if (!currentModel || !modelOwnsEffort(currentModel)) return currentEffort;
+    return splitModel(currentModel).level;
+  }
+
+  /* "" when there is nothing worth saying (agy's default, or a fixed model). */
+  function effortText() {
+    const v = effortNow();
+    return v ? EFFORT_LABEL[v] || v : "";
+  }
+
+  /* Switching family keeps the effort you had, or the nearest level the new
+     family has. Gemini 3.1 Pro has no Medium; from Medium you land on High. */
+  function pickVariant(f) {
+    if (!f.levels.length) return f.ids[""];
+    const now = effortNow();
+    const want = EFFORT_ORDER.includes(now) ? now : "medium";
+    if (f.ids[want]) return f.ids[want];
+    const wi = EFFORT_ORDER.indexOf(want);
+    let best = f.levels[0];
+    for (const l of f.levels) {
+      const d = Math.abs(EFFORT_ORDER.indexOf(l) - wi);
+      const bd = Math.abs(EFFORT_ORDER.indexOf(best) - wi);
+      if (d < bd || (d === bd && EFFORT_ORDER.indexOf(l) > EFFORT_ORDER.indexOf(best))) best = l;
+    }
+    return f.ids[best];
+  }
+
+  function chooseModel(id) {
+    currentModel = id;
+    vscode.postMessage({ type: "setModel", model: id, models: models });
+    paintEffort();
+    renderFallbackBanner();
+  }
 
   /* Spans, not buttons. These render INSIDE a .pick row, and a button nested
      in a button is invalid HTML the parser unnests — which would silently lift
      the control out of the row it belongs to. */
-  /* A real track with a knob you drag, not four buttons in a row. Stops are
-     small marks on the track; the knob is the thing you aim at and the thing
-     that tells you where you are. */
+  /* A real track with a knob you drag, not buttons in a row. Stops are small
+     marks on the track; the knob is the thing you aim at and the thing that
+     tells you where you are. */
   function effortSliderHtml() {
-    const i = Math.max(0, EFFORT_STEPS.indexOf(currentEffort));
-    const last = EFFORT_STEPS.length - 1;
+    const steps = effortSteps();
+    if (!steps) {
+      return '<span class="slider disabled" aria-disabled="true" ' +
+        'title="This model sets its own reasoning level" style="--pos:100%">' +
+        '<span class="slider-track"></span><span class="slider-knob"></span></span>';
+    }
+    const i = Math.max(0, steps.indexOf(effortNow()));
+    const last = Math.max(1, steps.length - 1);
     const pct = (n) => (n / last) * 100 + "%";
     return (
       '<span class="slider" data-slider="effort" role="slider" tabindex="0" ' +
-      'aria-label="Reasoning effort" aria-valuemin="0" aria-valuemax="' + last +
-      '" aria-valuenow="' + i + '" aria-valuetext="' + esc(EFFORT_LABEL[EFFORT_STEPS[i]]) +
+      'aria-label="Reasoning effort" aria-valuemin="0" aria-valuemax="' + (steps.length - 1) +
+      '" aria-valuenow="' + i + '" aria-valuetext="' + esc(EFFORT_LABEL[steps[i]]) +
       '" style="--pos:' + pct(i) + '">' +
-      '<span class="slider-track"></span>' +
-      EFFORT_STEPS.map((v, n) =>
+      '<span class="slider-track"></span><span class="slider-fill"></span>' +
+      steps.map((v, n) =>
         '<span class="slider-dot" style="left:' + pct(n) + '" ' +
-        'data-effort="' + v + '" title="' + esc(EFFORT_LABEL[v]) + '"></span>'
+        'data-effort="' + esc(v) + '" title="' + esc(EFFORT_LABEL[v]) + '"></span>'
       ).join("") +
       '<span class="slider-knob"></span>' +
       "</span>"
@@ -1079,27 +1949,41 @@
      each one would otherwise be a round trip; the value is committed on
      release instead. */
   function paintSlider(el, idx) {
-    const last = EFFORT_STEPS.length - 1;
+    const steps = effortSteps();
+    if (!steps) return;
+    const last = Math.max(1, steps.length - 1);
     el.style.setProperty("--pos", (idx / last) * 100 + "%");
     el.setAttribute("aria-valuenow", String(idx));
-    el.setAttribute("aria-valuetext", EFFORT_LABEL[EFFORT_STEPS[idx]]);
+    el.setAttribute("aria-valuetext", EFFORT_LABEL[steps[idx]]);
     // The row names the value, the way Claude's menu does.
     const row = el.closest(".pick");
     const meta = row && row.querySelector(".meta");
     if (meta && row.querySelector('[data-control="effort"]')) {
-      meta.textContent = EFFORT_LABEL[EFFORT_STEPS[idx]];
+      meta.textContent = EFFORT_LABEL[steps[idx]];
     }
   }
 
   function sliderIndex(el, clientX) {
+    const steps = effortSteps() || [""];
     const r = el.getBoundingClientRect();
-    const last = EFFORT_STEPS.length - 1;
+    const last = steps.length - 1;
     const t = Math.min(1, Math.max(0, (clientX - r.left) / (r.width || 1)));
     return Math.round(t * last);
   }
 
   function commitEffort(idx) {
-    currentEffort = EFFORT_STEPS[idx];
+    const steps = effortSteps();
+    if (!steps) return;
+    const level = steps[Math.max(0, Math.min(steps.length - 1, idx))];
+    const fam = familyMode();
+    if (fam) {
+      // Effort is part of the model id here: Gemini 3.1 Pro (High) is
+      // gemini-3.1-pro-high. Moving the slider switches the variant.
+      const id = fam.ids[level];
+      if (id && id !== currentModel) chooseModel(id);
+      return;
+    }
+    currentEffort = level;
     vscode.postMessage({ type: "setEffort", effort: currentEffort });
     paintEffort();
   }
@@ -1109,25 +1993,42 @@
     if (!sl) return;
     // Stop the row underneath from treating this as a click on itself.
     e.preventDefault();
-    sl.classList.add("dragging");
+    // Keep the drag when the pointer leaves the panel.
+    try { sl.setPointerCapture(e.pointerId); } catch { /* synthetic event */ }
+    sl.classList.add("pressed");
     let idx = sliderIndex(sl, e.clientX);
-    paintSlider(sl, idx);
-    const move = (ev) => { idx = sliderIndex(sl, ev.clientX); paintSlider(sl, idx); };
+    paintSlider(sl, idx);               // a click glides to its stop
+    const startX = e.clientX;
+    const move = (ev) => {
+      if (!sl.classList.contains("dragging") && Math.abs(ev.clientX - startX) < 3) return;
+      sl.classList.add("dragging");
+      idx = sliderIndex(sl, ev.clientX);
+      paintSlider(sl, idx);
+      // The knob follows the pointer; it settles on the stop at release.
+      const r = sl.getBoundingClientRect();
+      const t = Math.min(1, Math.max(0, (ev.clientX - r.left) / (r.width || 1)));
+      sl.style.setProperty("--pos", t * 100 + "%");
+    };
     const up = () => {
       document.removeEventListener("pointermove", move);
       document.removeEventListener("pointerup", up);
-      sl.classList.remove("dragging");
+      document.removeEventListener("pointercancel", up);
+      sl.classList.remove("dragging", "pressed");
+      paintSlider(sl, idx);
       commitEffort(idx);
     };
     document.addEventListener("pointermove", move);
     document.addEventListener("pointerup", up);
+    document.addEventListener("pointercancel", up);
   });
 
   /* Arrow keys, because a slider that only responds to a mouse is not one. */
   document.addEventListener("keydown", (e) => {
     const sl = e.target.closest && e.target.closest('[data-slider="effort"]');
     if (!sl) return;
-    const last = EFFORT_STEPS.length - 1;
+    const steps = effortSteps();
+    if (!steps) return;
+    const last = steps.length - 1;
     let idx = parseInt(sl.getAttribute("aria-valuenow"), 10) || 0;
     if (e.key === "ArrowRight" || e.key === "ArrowUp") { idx = Math.min(last, idx + 1); }
     else if (e.key === "ArrowLeft" || e.key === "ArrowDown") { idx = Math.max(0, idx - 1); }
@@ -1202,6 +2103,8 @@
     openPicker("Model", models.length
       ? modelRows()
       : [{ act: "noop", value: "", name: "Loading models…", meta: "agy models" }]);
+    modelsAwaited = true;
+    modelsDismissed = false;
     vscode.postMessage({ type: "listModels", open: true });
   }
 
@@ -1234,14 +2137,324 @@
     return [vendor && vendor + " " + rest, tierText].filter(Boolean).join(" · ");
   }
 
+  let availabilityByModel = new Map();
+  let quotaCountdownTimer = null;
+
+  function formatDuration(ms) {
+    if (!ms || ms <= 0) return "0s";
+    const s = Math.floor(ms / 1000);
+    const m = Math.floor(s / 60);
+    const h = Math.floor(m / 60);
+    const d = Math.floor(h / 24);
+    if (d > 0) return d + "d " + (h % 24) + "h";
+    if (h > 0) return h + "h " + (m % 60) + "m";
+    if (m > 0) return m + "m " + (s % 60) + "s";
+    return s + "s";
+  }
+
+  function startQuotaCountdown() {
+    stopQuotaCountdown();
+    quotaCountdownTimer = setInterval(() => {
+      let reachedReset = false;
+      const now = Date.now();
+      for (const [m, avail] of availabilityByModel.entries()) {
+        if (avail.resetAt && avail.resetAt <= now && (avail.status === "exhausted" || avail.status === "cooldown")) {
+          avail.status = "unknown";
+          avail.resetAt = undefined;
+          reachedReset = true;
+        }
+      }
+
+      // Only while a countdown is showing, and never mid-drag: rebuilding the
+      // menu every second dropped the slider out from under the pointer.
+      const counting = [...availabilityByModel.values()].some((a) =>
+        a.resetAt && (a.status === "exhausted" || a.status === "cooldown"));
+      if (counting && picker && !picker.hidden && picker.dataset.kind === "model" &&
+          !picker.querySelector(".slider.pressed")) {
+        openPicker("Model", modelRows(), "model");
+      }
+
+      updateModelButtonBadge();
+      renderFallbackBanner();
+
+      if (reachedReset) {
+        vscode.postMessage({ type: "refreshModelAvailability", reason: "reset-time-reached" });
+      }
+    }, 1000);
+  }
+
+  function stopQuotaCountdown() {
+    if (quotaCountdownTimer) {
+      clearInterval(quotaCountdownTimer);
+      quotaCountdownTimer = null;
+    }
+  }
+
+  function updateModelButtonBadge() {
+    paintQuota();
+    if (!modelBtn) return;
+    const avail = availabilityByModel.get(currentModel);
+    const isExhausted = avail && (avail.status === "exhausted" || avail.status === "cooldown");
+    modelBtn.textContent = shortModel(currentModel);
+    const lvl = effortText();
+    if (lvl) {
+      const s = document.createElement("span");
+      s.className = "lvl";
+      s.textContent = " " + lvl;
+      modelBtn.appendChild(s);
+    }
+    if (isExhausted) {
+      const rem = avail.resetAt ? Math.max(0, avail.resetAt - Date.now()) : 0;
+      const timeStr = rem > 0 ? formatDuration(rem) : "Exhausted";
+      // The gauge beside the / button already says so when agy reports a quota.
+      if (!quotaBtn || quotaBtn.hidden) {
+        modelBtn.appendChild(document.createTextNode(" · Out of quota (" + timeStr + ")"));
+      }
+      modelBtn.classList.add("modelchip--exhausted");
+    } else {
+      modelBtn.classList.remove("modelchip--exhausted");
+    }
+  }
+
+  function renderFallbackBanner() {
+    let banner = document.getElementById("quotaBanner");
+    const avail = availabilityByModel.get(currentModel);
+    const isExhausted = avail && (avail.status === "exhausted" || avail.status === "cooldown");
+
+    if (!isExhausted) {
+      if (banner) banner.remove();
+      return;
+    }
+
+    if (!banner) {
+      banner = document.createElement("div");
+      banner.id = "quotaBanner";
+      banner.className = "quota-banner";
+      const composerEl = document.getElementById("composer");
+      if (composerEl && composerEl.parentElement) {
+        composerEl.parentElement.insertBefore(banner, composerEl);
+      }
+    }
+
+    const rem = avail.resetAt ? Math.max(0, avail.resetAt - Date.now()) : 0;
+    const timeStr = rem > 0 ? formatDuration(rem) : "";
+
+    // Effort variants of one model share its quota, so only another model helps.
+    const family = splitModel(currentModel).family;
+    const altModel = (models || []).find((m) => {
+      if (splitModel(m).family === family) return false;
+      const a = availabilityByModel.get(m);
+      return !a || a.status === "available" || a.status === "low" || a.status === "unknown";
+    });
+
+    banner.innerHTML =
+      '<div class="quota-banner-title"><b>' + esc(shortModel(currentModel)) + ' is out of capacity</b></div>' +
+      '<div class="quota-banner-sub">' + (timeStr ? 'Available again in ' + esc(timeStr) : 'Quota exhausted') + '</div>' +
+      '<div class="quota-banner-actions">' +
+      (altModel
+        ? '<button class="btn-switch-alt" type="button" data-act="switch-model" data-model="' + esc(altModel) + '">Switch to ' + esc(shortModel(altModel)) + '</button>'
+        : '') +
+      '<button class="btn-choose-alt" type="button" data-act="choose-model">Choose model</button>' +
+      '</div>';
+  }
+
+  /* ---------- quota and cache ---------- */
+
+  /* agy counts cached input apart from input_tokens, and its total adds both. */
+  function inputOf(u) {
+    const fresh = (u && u.input_tokens) || 0, cached = (u && u.cache_read_tokens) || 0;
+    return { fresh: fresh, cached: cached, all: fresh + cached };
+  }
+
+  function modelKey() { return currentModel + "|" + (currentEffort || ""); }
+
+  const kilo = (n) => (n >= 1000 ? (n / 1000).toFixed(n >= 10000 ? 0 : 1) + "k" : String(n));
+
+  // Never round a sliver up to nothing left, or nearly full up to full.
+  function percent(f) {
+    if (f <= 0) return "0%";
+    if (f >= 1) return "100%";
+    return Math.min(99, Math.max(1, Math.round(f * 100))) + "%";
+  }
+
+  /* The group naming the current model in its description, else the only one. */
+  function quotaGroup(model) {
+    const name = model ? splitModel(model).family && shortModel(model).toLowerCase() : "";
+    return (name && quota.find((g) => String(g.description).toLowerCase().includes(name))) ||
+      (quota.length === 1 || !model ? quota[0] : null) || null;
+  }
+
+  /* The limit that runs out first is the one that stops you. */
+  function tightest(group) {
+    const b = group ? group.buckets.filter((x) => x.remaining != null) : [];
+    return b.sort((x, y) => x.remaining - y.remaining || (y.resetAt || 0) - (x.resetAt || 0))[0] || null;
+  }
+
+  function resetIn(b) {
+    const ms = b && b.resetAt ? b.resetAt - Date.now() : 0;
+    return ms > 0 ? formatDuration(ms) : "";
+  }
+
+  function quotaShort() {
+    const b = tightest(quotaGroup(currentModel));
+    return b ? percent(b.remaining) + " left" : "";
+  }
+
+  /* A quota error rarely says when it ends, so the banner guessed. agy usage
+     knows, and the banner and the gauge must not disagree. */
+  function applyQuotaReset() {
+    for (const [m, a] of availabilityByModel.entries()) {
+      const b = tightest(quotaGroup(m === "default" ? "" : m));
+      if (a.status === "exhausted" && b && b.remaining <= 0 && b.resetAt > Date.now()) a.resetAt = b.resetAt;
+    }
+    updateModelButtonBadge();
+    renderFallbackBanner();
+  }
+
+  const quotaBtn = document.getElementById("quotaBtn");
+
+  function paintQuota() {
+    if (!quotaBtn) return;
+    const b = tightest(quotaGroup(currentModel));
+    quotaBtn.hidden = !b;
+    if (!b) return;
+    const wait = b.remaining <= 0 ? resetIn(b) : "";
+    quotaBtn.dataset.level = b.remaining <= 0 ? "out" : b.remaining <= 0.2 ? "low" : "ok";
+    document.getElementById("quotaRing").setAttribute("stroke-dasharray", b.remaining * 100 + " 100");
+    document.getElementById("quotaText").innerHTML = percent(b.remaining) +
+      (wait ? '<span class="wait"> · ' + wait + "</span>" : "");
+    const reset = resetIn(b);
+    quotaBtn.title = b.name + ": " + percent(b.remaining) + " left" + (reset ? ", resets in " + reset : "");
+    quotaBtn.setAttribute("aria-label", "Usage. " + quotaBtn.title);
+  }
+
+  /* agy keeps a separate cache per model and effort level, so a switch in the
+     middle of a chat sends the whole chat again as new input. */
+  function switchCost() {
+    const n = inputOf(lastCall).all;
+    return n >= 8000 ? "switching now re-sends this chat (" + kilo(n) + " tokens)" : "";
+  }
+
+  function bar(label, value, fraction, level, sub) {
+    return '<div class="ubar" data-level="' + level + '"><div class="ubar-top"><span>' + esc(label) +
+      "</span><b>" + esc(value) + "</b></div>" +
+      (fraction == null ? "" : '<div class="ubar-track"><i style="width:' + fraction * 100 + '%"></i></div>') +
+      (sub ? '<div class="ubar-sub">' + esc(sub) + "</div>" : "") + "</div>";
+  }
+
+  function usageTip() {
+    const n = inputOf(lastCall).all;
+    if (n && lastCallModel !== modelKey()) {
+      return "You changed the model or effort in this chat, so the next message re-sends all " +
+        kilo(n) + " tokens instead of reading them from cache.";
+    }
+    if (n >= 50000) return "This chat is long. Compact it, or start a new one for a new task.";
+    return "Quota lasts longer with one chat per task, lower effort for easy work, and no model switch mid-chat.";
+  }
+
+  function usageHtml() {
+    let html = "";
+    for (const g of quota) {
+      html += '<div class="picker-sec">' + esc(g.name) + "</div>";
+      for (const b of g.buckets) {
+        const reset = resetIn(b);
+        const left = b.remaining != null ? percent(b.remaining) + " left" : b.amount.toLocaleString() + " left";
+        html += bar(b.name, left, b.remaining, b.remaining == null ? "ok" : b.remaining <= 0 ? "out" : b.remaining <= 0.2 ? "low" : "ok",
+          reset && "Resets in " + reset + " · " + new Date(b.resetAt).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" }));
+      }
+    }
+    if (!quota.length) html += '<div class="ubar-sub">Quota is not available. It needs agy 1.5.22 or newer and a signed-in account.</div>';
+
+    html += '<div class="picker-sec">This chat</div>';
+    const call = inputOf(lastCall), turn = inputOf(lastUsage);
+    if (!turn.all && !call.all) {
+      html += '<div class="ubar-sub">Token use appears after the first answer.</div>';
+    } else {
+      if (call.all) html += bar("Context", kilo(call.all) + " tokens", null, "ok", "Sent again with every message");
+      const t = turn.all ? turn : call;
+      html += bar("Read from cache", percent(t.cached / t.all), t.cached / t.all, "ok",
+        "Last turn: " + kilo(t.cached) + " of " + kilo(t.all) + " input tokens, " + kilo((lastUsage || lastCall).output_tokens || 0) + " output");
+    }
+    html += '<div class="usage-tip">' + esc(usageTip()) + "</div>";
+    if (call.all) {
+      html += '<div class="usage-actions">' +
+        '<button class="pick btn-alt" type="button" data-act="slash" data-value="/compact">Compact</button>' +
+        '<button class="pick btn-alt" type="button" data-act="slash" data-value="/new">New chat</button></div>';
+    }
+    return html;
+  }
+
+  function openUsage() {
+    openCustom("Usage", usageHtml(), "usage");
+    vscode.postMessage({ type: "readQuota" });
+  }
+
+  function refreshUsageMenu() {
+    const el = picker && !picker.hidden && picker.dataset.kind === "usage" && picker.querySelector(".picker-custom");
+    if (el) morphHtml(el, usageHtml());
+  }
+
+  if (quotaBtn) quotaBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (picker && !picker.hidden && picker.dataset.kind === "usage") { closePicker(); input.focus(); return; }
+    openUsage();
+  });
+
+  /* Keep the countdown honest, and ask again once a limit has reset. */
+  setInterval(() => {
+    if (quota.some((g) => g.buckets.some((b) => b.resetAt && b.resetAt <= Date.now()))) {
+      vscode.postMessage({ type: "readQuota" });
+    }
+    paintQuota();
+    refreshUsageMenu();
+  }, 60000);
+
+  function quotaFor(id) {
+    const avail = availabilityByModel.get(id) || { status: "unknown" };
+    const rem = avail.resetAt ? Math.max(0, avail.resetAt - Date.now()) : 0;
+    if (avail.status === "exhausted") return rem > 0 ? "Out of quota · resets " + formatDuration(rem) : "Out of quota";
+    if (avail.status === "cooldown") return rem > 0 ? "Rate limited · " + formatDuration(rem) : "Rate limited";
+    if (avail.status === "disabled") return "Disabled";
+    if (avail.status === "low") {
+      const pct = avail.remainingFraction != null ? Math.round(avail.remainingFraction * 100) : 12;
+      return "Low quota · " + pct + "%";
+    }
+    return "";
+  }
+
+  function effortRow(section) {
+    return {
+      section: section,
+      act: "noop", value: "", name: "Effort",
+      meta: effortSteps() ? effortText() || "Default" : "set by model",
+      control: effortSliderHtml(), controlKind: "effort",
+    };
+  }
+
+  /* One row per model, the effort slider underneath — Claude Code's /model. */
   function modelRows() {
     if (!models.length) {
+      // The reason comes from agy or from the spawn that failed. Guessing
+      // between "no agy" and "no output" told the user neither.
       return [{ act: "noop", value: "", name: "No models available",
-                meta: "agy not found or `agy models` returned nothing" }];
+                meta: modelsReason || "`agy models` returned nothing" }];
     }
-    return models
-      .map((m) => ({ act: "model", value: m, name: m, meta: describeModel(m), on: m === currentModel }))
-      .concat([{ act: "model", value: "", name: "Default", meta: "agy's own default", on: !currentModel }]);
+    const cur = familyOf(currentModel);
+    const rows = modelFamilies().map((f) => {
+      const levels = f.levels.length > 1
+        ? f.levels.map((l) => EFFORT_LABEL[l]).join(" · ")
+        : f.levels.length ? EFFORT_LABEL[f.levels[0]] : "";
+      return {
+        act: "family",
+        value: f.family,
+        name: f.label,
+        meta: [quotaFor(pickVariant(f)), levels].filter(Boolean)[0] || "",
+        on: !!cur && cur.family === f.family,
+      };
+    });
+    rows.push({ act: "model", value: "", name: "Default", meta: "agy's own default", on: !currentModel });
+    rows.push(effortRow(""));
+    return rows;
   }
 
   if (modelBtn) modelBtn.addEventListener("click", () => {
@@ -1281,11 +2494,12 @@
   }
 
   const plusBtn = document.getElementById("plusBtn");
-  if (plusBtn) plusBtn.addEventListener("click", () => {
+  if (plusBtn) plusBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (picker && !picker.hidden && (picker.dataset.kind === "plus" || picker.dataset.kind === "add")) {
+      return closePicker();
+    }
     closePicker();
-    // Two different intents used to share one button: attaching something from
-    // disk, and pulling in a file that is already in the workspace. The dialog
-    // only served the first.
     openPicker("Add context", [
       { act: "upload", value: "", name: "Upload a file…", meta: "from disk", icon: ICON_UPLOAD },
       { act: "browse", value: "", name: "Browse workspace", meta: "files and folders", icon: ICON_FOLDER },
@@ -1296,8 +2510,7 @@
      menu shows a slider next to the thing it sets. */
   function openExecution() {
     openPicker("Execution", [
-      { act: "noop", value: "", name: "Effort", meta: "faster ↔ deeper",
-        control: effortSliderHtml(), controlKind: "effort" },
+      effortRow(),
       { act: "noop", value: "", name: "Sandbox", meta: "restrict terminal access",
         control: toggleHtml("sandbox", currentSandbox), controlKind: "sandbox" },
       { act: "noop", value: "", name: "Tool access",
@@ -1306,10 +2519,151 @@
     ], "effort");
   }
 
+  let slashRequestId = 0;
+
+  function filterLocalSlashCommands(list, query) {
+    const q = String(query || "").trim().toLowerCase().replace(/^\//, "");
+    if (!q) return list;
+    return list.filter((cmd) => {
+      const name = String(cmd.name || "").toLowerCase().replace(/^\//, "");
+      const desc = String(cmd.description || "").toLowerCase();
+      return name.includes(q) || desc.includes(q);
+    });
+  }
+
+  function requestSlashCommands(query) {
+    const q = query || "/";
+    const requestId = ++slashRequestId;
+
+    const list = cachedCommands.length ? cachedCommands : DEFAULT_SLASH_COMMANDS;
+    const filtered = filterLocalSlashCommands(list, q);
+    openPicker("Commands", renderSlashRows(filtered), "slash");
+
+    vscode.postMessage({
+      type: "listSlash",
+      query: q,
+      requestId: requestId,
+    });
+
+    setTimeout(() => {
+      if (requestId !== slashRequestId || !picker || picker.hidden || picker.dataset.kind !== "slash") {
+        return;
+      }
+      if (!cachedCommands.length && picker.textContent.includes("Loading")) {
+        openPicker(
+          "Commands",
+          [{ act: "noop", value: "", name: "Could not load commands", meta: "Reload the extension and try again" }],
+          "slash"
+        );
+      }
+    }, 2000);
+  }
+
+  /* ---------- action menu (the "/" button) ----------
+     Claude Code's menu: a filter on top, then Context, Model and the slash
+     commands, each a row you click or a control you set in place. */
+  function actionRows() {
+    const S_CTX = "Context", S_MODEL = "Model", S_CUSTOM = "Customize", S_CMD = "Slash commands";
+    const rows = [
+      { section: S_CTX, act: "upload", value: "", name: "Attach file…" },
+      { section: S_CTX, act: "browse", value: "", name: "Mention file from this project…" },
+      { section: S_CTX, act: "slash", value: "/clear", name: "Clear conversation" },
+      { section: S_CTX, act: "slash", value: "/compact", name: "Compact conversation" },
+      { section: S_CTX, act: "slash", value: "/resume", name: "Resume conversation…" },
+      { section: S_CTX, act: "slash", value: "/rename", name: "Rename conversation…" },
+      { section: S_CTX, act: "slash", value: "/usage", name: "Usage and quota…", meta: quotaShort() },
+      { section: S_CTX, act: "slash", value: "/export", name: "Export conversation" },
+      { section: S_CTX, act: "slash", value: "/copy", name: "Copy last response" },
+      { section: S_MODEL, act: "slash", value: "/model", name: "Switch model…", meta: shortModel(currentModel) },
+      effortRow(S_MODEL),
+      { section: S_MODEL, act: "slash", value: "/mode", name: "Agent mode…", meta: MODE_LABEL[currentMode] || "Auto" },
+      { section: S_MODEL, act: "noop", value: "", name: "Sandbox", meta: "restrict terminal access",
+        control: toggleHtml("sandbox", currentSandbox), controlKind: "sandbox" },
+      { section: S_MODEL, act: "noop", value: "", name: "Tool access", meta: "run tools without asking",
+        control: toggleHtml("tools", currentTools), controlKind: "tools" },
+      { section: S_CUSTOM, act: "slash", value: "/memory", name: "Memory", meta: "AGENTS.md" },
+      { section: S_CUSTOM, act: "slash", value: "/mcp", name: "MCP servers…" },
+      { section: S_CUSTOM, act: "slash", value: "/skills", name: "Skills…" },
+      { section: S_CUSTOM, act: "slash", value: "/agents", name: "Agents…" },
+      { section: S_CUSTOM, act: "slash", value: "/permissions", name: "Permissions…" },
+      { section: S_CUSTOM, act: "slash", value: "/config", name: "Settings…" },
+    ];
+    const cmds = (cachedCommands.length ? cachedCommands : DEFAULT_SLASH_COMMANDS)
+      .filter((c) => c.name !== "/effort" && c.name !== "/sandbox");
+    for (const r of renderSlashRows(cmds)) rows.push(Object.assign(r, { section: S_CMD, icon: "", cmd: true }));
+    return rows;
+  }
+
+  function filterRows(rows, query) {
+    const q = String(query || "").trim().toLowerCase();
+    if (!q) return rows;
+    return rows.filter((r) =>
+      (r.name + " " + (r.meta || "") + " " + (r.value || "")).toLowerCase().includes(q));
+  }
+
+  function openActionMenu() {
+    if (!picker) return;
+    closePicker();
+    picker.dataset.kind = "actions";
+    picker.innerHTML =
+      '<div class="picker-filter"><input type="text" placeholder="Filter actions…" ' +
+      'spellcheck="false" autocomplete="off" aria-label="Filter actions"></div>' +
+      '<div class="picker-rows"></div>';
+    picker.hidden = false;
+    const filter = picker.querySelector(".picker-filter input");
+    const list = picker.querySelector(".picker-rows");
+    const paint = () => {
+      const rows = filterRows(actionRows(), filter.value);
+      list.innerHTML = rows.length
+        ? rowsHtml(rows)
+        : '<div class="picker-sec">No matching actions</div>';
+    };
+    paint();
+    filter.addEventListener("input", paint);
+    filter.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        const first = list.querySelector('.pick:not([data-act="noop"])');
+        if (first) first.click();
+      } else if (e.key === "ArrowDown") {
+        e.preventDefault();
+        const first = list.querySelector(".pick");
+        if (first) first.focus();
+      }
+    });
+    filter.focus();
+  }
+
+  /* Up/Down walk the rows of any open menu; Up from the first row returns to
+     the filter. A slider keeps its own arrows. */
+  function pickNav(e) {
+    if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+    if (e.target.closest && e.target.closest("[data-slider]")) return;
+    if (e.target.matches && e.target.matches(".picker-filter input")) return;
+    const rows = [...e.currentTarget.querySelectorAll(".pick")];
+    if (!rows.length) return;
+    e.preventDefault();
+    const i = rows.indexOf(document.activeElement);
+    const n = i < 0 ? (e.key === "ArrowDown" ? 0 : rows.length - 1) : i + (e.key === "ArrowDown" ? 1 : -1);
+    if (n < 0) {
+      const f = e.currentTarget.querySelector(".picker-filter input");
+      if (f) f.focus();
+      return;
+    }
+    if (rows[n]) rows[n].focus();
+  }
+  if (picker) picker.addEventListener("keydown", pickNav);
+  if (pickerTop) pickerTop.addEventListener("keydown", pickNav);
+
   const slashBtn = document.getElementById("slashBtn");
-  if (slashBtn) slashBtn.addEventListener("click", () => {
-    if (picker && !picker.hidden) return closePicker();
-    vscode.postMessage({ type: "listSlash", query: "/" });
+  if (slashBtn) slashBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (picker && !picker.hidden && (picker.dataset.kind === "actions" || picker.dataset.kind === "slash")) {
+      closePicker();
+      input.focus();
+      return;
+    }
+    openActionMenu();
   });
 
   if (newBtn) newBtn.addEventListener("click", () => {
@@ -1323,17 +2677,19 @@
   function repaint(el, kind) {
     const holder = el.closest(".rowcontrol, .picker-custom");
     if (!holder) return;
-    holder.innerHTML =
+    morphHtml(holder,
       kind === "effort" ? effortSliderHtml()
       : kind === "tools" ? toggleHtml("tools", currentTools)
-      : toggleHtml("sandbox", currentSandbox);
+      : toggleHtml("sandbox", currentSandbox));
   }
 
   const onCustom = (e) => {
     // Effort is handled by the pointer/keyboard slider handlers above. Leaving
     // a click branch here too made every drag commit the value twice.
     if (e.target.closest('[data-slider="effort"]')) return true;
-    const sw = e.target.closest("[data-toggle]");
+    // The whole row flips its switch: a bigger target, and Enter/Space work.
+    const row = e.target.closest('.pick[data-act="noop"]');
+    const sw = e.target.closest("[data-toggle]") || (row && row.querySelector("[data-toggle]"));
     if (sw) {
       const which = sw.dataset.toggle;
       if (which === "tools") {
@@ -1359,9 +2715,10 @@
     if (act === "noop") return;
     closePicker();
     if (act === "model") {
-      currentModel = value;
-      if (modelBtn) modelBtn.textContent = shortModel(value);
-      vscode.postMessage({ type: "setModel", model: value, models: models });
+      chooseModel(value);
+    } else if (act === "family") {
+      const f = modelFamilies().find((x) => x.family === value);
+      if (f) chooseModel(pickVariant(f));
     } else if (act === "mode") {
       vscode.postMessage({ type: "setMode", mode: value });
     } else if (act === "sandbox") {
@@ -1394,10 +2751,97 @@
 
   /* Native commands do the thing; TUI-only ones are inserted as text, because
      firing them into print mode would look like they ran when they did not. */
-  function runSlash(name) {
+  /* A panel command that runs a turn shows it as one, like a typed prompt. */
+  function startCommandTurn(text) {
+    if (busy) {
+      noteLine("Wait for the current turn to finish, or press Esc to stop it.");
+      return false;
+    }
+    addTurn("user", text);
+    toolRows = {};
+    thinkingTurn = thinking();
+    setBusy(true);
+    return true;
+  }
+
+  function noteLine(text) {
+    clearEmpty();
+    const n = document.createElement("div");
+    n.className = "tools-notice note";
+    n.textContent = text;
+    log.appendChild(n);
+    scrollToLatest();
+  }
+
+  function transcriptMarkdown() {
+    const out = [];
+    log.querySelectorAll(".turn").forEach((t) => {
+      if (t.dataset.thinking) return;
+      const b = t.querySelector(".bubble");
+      const text = (t.dataset.raw || (b ? b.innerText || b.textContent : "") || "").trim();
+      if (!text) return;
+      const who = t.classList.contains("user") ? "You" : t.classList.contains("error") ? "Error" : "Antigravity";
+      out.push("## " + who + "\n\n" + text);
+    });
+    return out.length ? "# Antigravity conversation\n\n" + out.join("\n\n") + "\n" : "";
+  }
+
+  function usageNote() {
+    if (!lastUsage) return "No token usage yet. It appears after the first turn.";
+    const u = lastUsage;
+    const n = (x) => (x || 0).toLocaleString();
+    return "Last turn: " + n(u.input_tokens) + " new input · " + n(u.cache_read_tokens) + " from cache · " +
+      n(u.output_tokens) + " output" +
+      (u.thinking_tokens ? " · " + n(u.thinking_tokens) + " thinking" : "") +
+      " · " + n(u.total_tokens) + " total tokens. Use /compact to shrink the context.";
+  }
+
+  function runSlash(name, args) {
+    args = args || "";
+    // Submitting "/compact" left the typed-command list open over the turn.
+    closePicker();
     input.value = "";
     autosize();
     switch (name) {
+      case "/compact":
+        if (startCommandTurn("/compact" + (args ? " " + args : ""))) {
+          vscode.postMessage({ type: "compact", instructions: args });
+        }
+        return;
+      case "/init":
+        if (startCommandTurn("/init")) vscode.postMessage({ type: "init" });
+        return;
+      case "/review":
+        if (startCommandTurn("/review" + (args ? " " + args : ""))) {
+          vscode.postMessage({ type: "review", extra: args });
+        }
+        return;
+      case "/export":
+        vscode.postMessage({ type: "exportConversation", markdown: transcriptMarkdown() });
+        return;
+      case "/rename":
+        vscode.postMessage({ type: "renameConversation" });
+        return;
+      case "/config":
+      case "/settings":
+        vscode.postMessage({ type: "openSettings" });
+        return;
+      case "/permissions":
+        vscode.postMessage({ type: "openPermissions" });
+        return;
+      case "/memory":
+        vscode.postMessage({ type: "openMemory" });
+        return;
+      case "/changelog":
+        vscode.postMessage({ type: "changelog" });
+        return;
+      case "/context":
+      case "/cost":
+        noteLine(usageNote());
+        return;
+      case "/usage":
+        openUsage();
+        return;
       case "/model":
         openModelPicker();
         return;
@@ -1464,8 +2908,9 @@
   /* Slash navigator: typing "/" at the start of an empty-ish prompt filters. */
   input.addEventListener("input", () => {
     const v = input.value;
-    if (v.startsWith("/") && !v.includes("\n")) {
-      vscode.postMessage({ type: "listSlash", query: v });
+    // Past the first space you are typing arguments, not looking for a command.
+    if (v.startsWith("/") && !/\s/.test(v)) {
+      requestSlashCommands(v);
     } else if (picker && !picker.hidden && picker.dataset.kind === "slash") {
       closePicker();
     }

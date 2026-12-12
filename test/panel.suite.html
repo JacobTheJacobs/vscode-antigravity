@@ -20,12 +20,13 @@
 <div id="picker" class="picker" hidden></div>
 <form id="composer" class="composer"><div class="inputwrap">
   <div id="queue" class="queue" hidden></div>
-  <div id="tray" class="tray" hidden></div>
+  <div id="contextShelf" class="context-shelf" hidden></div>
   <textarea id="input" rows="1" placeholder="Ask Antigravity…"></textarea>
   <button id="micBtn" class="micbtn" type="button" hidden></button>
   <div class="tools">
     <button id="plusBtn" class="toolbtn" type="button">+</button>
     <button id="slashBtn" class="toolbtn" type="button">/</button>
+    <button id="quotaBtn" class="quotabtn" type="button" hidden><svg viewBox="0 0 16 16" class="ring"><circle cx="8" cy="8" r="6"/><circle id="quotaRing" class="left" cx="8" cy="8" r="6" pathLength="100" transform="rotate(-90 8 8)"/></svg><span id="quotaText"></span></button>
     <span class="grow"></span>
     <span id="usage" class="usage" hidden></span>
     <span id="modelBtn" class="modelchip">agy</span>
@@ -61,6 +62,78 @@
   const names = (p) => rows(p).map(r => (r.querySelector('.name')||{}).textContent);
   const metas = (p) => rows(p).map(r => (r.querySelector('.meta')||{}).textContent);
   const reset = () => { __reply({type:'resumed', id:''}); window.__sent.length = 0; };
+
+  /* ---------------- QUOTA ---------------- */
+  log.push('— quota and cache —');
+  const Q = () => document.getElementById('quotaBtn');
+  const H = 3600e3;
+  const bucket = (left, inMs, name) => ({name: name || 'Weekly Limit', remaining: left, resetAt: Date.now() + inMs + 500});
+  const group = (desc, ...buckets) => ({name: desc, description: 'Models within this group: ' + desc, buckets});
+  const setQuota = (...groups) => __reply({type:'quota', groups});
+  const menu = () => P().hidden ? 'closed' : P().textContent;
+  const HY = 'gemini-4-hydrogen-high', HX = 'gemini-4-hydrogen-xhigh';
+  const pickModel = (id) => __reply({type:'models', models:[HY, HX, 'other-1-high'], current:id, modelLabels:{
+    [HY]:'Gemini 4 Hydrogen (High)', [HX]:'Gemini 4 Hydrogen (Extra High)', 'other-1-high':'Other 1 (High)'}});
+
+  check('no gauge before agy reports a quota', () => Q().hidden, true);
+  check('the gauge sits right after the / button', () => document.getElementById('slashBtn').nextElementSibling.id, 'quotaBtn');
+  check('the gauge shows what is left', () => { setQuota(group('Gemini 4 Hydrogen', bucket(0.734, 50*H))); return Q().textContent + ' ' + Q().dataset.level; }, '73% ok');
+  check('a sliver left is not rounded to 0%', () => { setQuota(group('G', bucket(0.002, H))); return Q().textContent + ' ' + Q().dataset.level; }, '1% low');
+  check('nearly full is not rounded to 100%', () => { setQuota(group('G', bucket(0.998, H))); return Q().textContent; }, '99%');
+  check('used up shows when it comes back', () => { setQuota(group('G', bucket(0, 38*H))); return Q().textContent + ' ' + Q().dataset.level; }, '0% · 1d 14h out');
+  check('the tightest limit is the one shown', () => { setQuota(group('G', bucket(0.9, 90*H), bucket(0.1, 2*H, '5-hour limit'))); return Q().textContent; }, '10%');
+  check('the gauge follows the selected model', () => {
+    setQuota(group('Gemini 4 Hydrogen', bucket(0.5, H)), group('Other 1', bucket(0.25, H)));
+    pickModel('other-1-high'); const a = Q().textContent; pickModel(HY); return a + ' ' + Q().textContent;
+  }, '25% 50%');
+  check('an unknown quota hides the gauge', () => { setQuota(); return Q().hidden; }, true);
+  check('a counted limit has no percentage', () => {
+    setQuota({name:'G', description:'', buckets:[{name:'Daily', amount:12}]}); Q().hidden = false; Q().click();
+    const t = menu(); document.body.click(); return /Daily12 left/.test(t) && Q().hidden === false;
+  }, true);
+
+  check('the menu opens, asks agy again, and toggles shut', () => {
+    reset(); setQuota(group('Gemini 4 Hydrogen', bucket(0.734, 50*H))); window.__sent.length = 0;
+    Q().click(); const t = menu(); const asked = window.__sent.some(m => m.type === 'readQuota');
+    Q().click(); return /Weekly Limit73% left/.test(t) + ' ' + /Resets in 2d 2h/.test(t) + ' ' + asked + ' ' + menu();
+  }, 'true true true closed');
+  const call = (fresh, cached, final) => __reply({type:'usage', final: !!final, usage:{input_tokens:fresh, cache_read_tokens:cached, output_tokens:200, total_tokens:fresh+cached+200}});
+  check('context is the last call, cache share is the turn', () => {
+    call(50000, 0); call(2500, 47500); call(52500, 47500, true); Q().click();
+    return /Context50k tokens/.test(menu()) + ' ' + /Read from cache48%/.test(menu());
+  }, 'true true');
+  check('an open menu updates in place', () => {
+    const el = P().querySelector('.ubar'); setQuota(group('Gemini 4 Hydrogen', bucket(0.6, 50*H)));
+    return el.isConnected + ' ' + /60% left/.test(menu());
+  }, 'true true');
+  check('a long chat suggests compacting', () => /This chat is long/.test(menu()), true);
+  check('switching effort mid-chat says what it costs', () => {
+    pickModel(HX); __reply({type:'quota', groups:[group('Gemini 4 Hydrogen', bucket(0.6, 50*H))]});
+    return /changed the model or effort/.test(menu());
+  }, true);
+  check('the model menu warns before a switch', () => {
+    document.getElementById('modelBtn').click(); const t = menu(); document.body.click(); return /re-sends this chat \(50k tokens\)/.test(t);
+  }, true);
+  check('a new chat has nothing to warn about', () => {
+    reset(); document.getElementById('modelBtn').click(); const t = menu(); document.body.click();
+    Q().click(); const u = menu(); document.body.click();
+    return /re-sends/.test(t) + ' ' + /Token use appears/.test(u);
+  }, 'false true');
+  check('Compact in the menu runs /compact', () => {
+    call(10000, 0); Q().click(); window.__sent.length = 0;
+    P().querySelector('[data-value="/compact"]').click();
+    const ok = window.__sent.some(m => m.type === 'compact'); __reply({type:'done'}); return ok + ' ' + menu();
+  }, 'true closed');
+  check('the banner uses the real reset time, not a guess', () => {
+    reset(); pickModel(HY);
+    const out = () => __reply({type:'models', current:HY, availability:{[HY]:{modelId:HY, status:'exhausted', resetAt:Date.now() + 2*H}}});
+    setQuota(); out(); setQuota(group('Gemini 4 Hydrogen', bucket(0, 38*H)));
+    const first = document.getElementById('quotaBanner').textContent; out();
+    const b = (document.getElementById('quotaBanner')||{}).textContent || 'MISSING';
+    __reply({type:'models', current:HY, availability:{[HY]:{modelId:HY, status:'available'}}});
+    return /1d 14h/.test(first) + ' ' + /1d 14h/.test(b);
+  }, 'true true');
+  setQuota(); pickModel(''); reset(); document.getElementById('log').innerHTML = '';
 
   /* ---------------- TOOLS ---------------- */
   log.push('— tool rows —');
@@ -223,8 +296,8 @@
   check('a pasted image becomes a tray chip', () => {
     reset(); input.value = '';
     __reply({type:'pasted', path:'shot.png', name:'shot.png', src:'data:image/png;base64,iVBORw0KGgo='});
-    const tray = document.getElementById('tray');
-    return (tray.hidden ? 'HIDDEN' : 'shown') + ', chips=' + tray.querySelectorAll('.chipimg').length +
+    const tray = document.getElementById('contextShelf');
+    return (tray.hidden ? 'HIDDEN' : 'shown') + ', chips=' + tray.querySelectorAll('.context-item-image').length +
       ', img=' + tray.querySelectorAll('img').length;
   }, 'shown, chips=1, img=1');
 
@@ -236,17 +309,17 @@
   }, '[{"type":"send","text":"what is this @shot.png"}]');
 
   check('the tray empties once the turn is sent', () => {
-    const tray = document.getElementById('tray');
-    return tray.hidden ? 'empty' : 'STILL ' + tray.querySelectorAll('.chipimg').length;
+    const tray = document.getElementById('contextShelf');
+    return tray.hidden ? 'empty' : 'STILL ' + tray.querySelectorAll('.context-item-image').length;
   }, 'empty');
 
   check('dropping a chip removes only that one', () => {
     reset(); input.value = '';
     __reply({type:'pasted', path:'a.png', name:'a.png', src:'data:image/png;base64,x'});
     __reply({type:'pasted', path:'b.png', name:'b.png', src:'data:image/png;base64,y'});
-    document.querySelectorAll('#tray .chipx')[0].click();
-    return document.querySelectorAll('#tray .chipimg').length + ' left: ' +
-      (document.querySelector('#tray .chipname')||{}).textContent;
+    document.querySelectorAll('#contextShelf [data-drop]')[0].click();
+    return document.querySelectorAll('#contextShelf .context-item-image').length + ' left: ' +
+      (document.querySelector('#contextShelf .context-title')||{}).textContent;
   }, '1 left: b.png');
 
   /* ---------------- CONTEXT: workspace folders ---------------- */

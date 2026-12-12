@@ -18,40 +18,52 @@ export function activate(context: vscode.ExtensionContext): void {
             { webviewOptions: { retainContextWhenHidden: true } }
         ),
 
+        vscode.commands.registerCommand('antigravity.addSelectionToChat', async () => {
+            const editor = vscode.window.activeTextEditor;
+            if (!editor) {
+                vscode.window.showInformationMessage('Antigravity: open a file and select some code first.');
+                return;
+            }
+            const hasSelection = editor.selections.some((s) => !s.isEmpty);
+            if (!hasSelection) {
+                vscode.window.showInformationMessage('Antigravity: nothing selected.');
+                return;
+            }
+            await provider.addEditorSelections(editor);
+        }),
+
         vscode.commands.registerCommand('antigravity.askAboutSelection', async () => {
             const editor = vscode.window.activeTextEditor;
             if (!editor) {
                 vscode.window.showInformationMessage('Antigravity: open a file and select some code first.');
                 return;
             }
-            const selection = editor.document.getText(editor.selection);
-            if (!selection.trim()) {
+            const hasSelection = editor.selections.some((s) => !s.isEmpty);
+            if (!hasSelection) {
                 vscode.window.showInformationMessage('Antigravity: nothing selected.');
                 return;
             }
-            const question = await vscode.window.showInputBox({
-                prompt: 'Ask Antigravity about the selection',
-                placeHolder: 'What does this do? / Find the bug / Refactor this…',
-                value: 'Explain this code.',
-            });
-            if (!question) return;
-
-            // Reference the file by path and line rather than only pasting the
-            // text: agy runs in the workspace and can open the file itself, so
-            // it keeps the surrounding context the selection alone would lose.
-            const rel = vscode.workspace.asRelativePath(editor.document.uri);
-            const start = editor.selection.start.line + 1;
-            const end = editor.selection.end.line + 1;
-            const lang = editor.document.languageId;
-            const prompt =
-                `${question}\n\n` +
-                `File: ${rel} (lines ${start}-${end})\n\n` +
-                '```' + lang + '\n' + selection + '\n```';
-
-            await provider.ask(prompt);
+            await provider.addEditorSelections(editor);
         }),
 
         vscode.commands.registerCommand('antigravity.newSession', () => provider.newSession()),
+
+        vscode.commands.registerCommand('antigravity.addFileToChat', async (uri?: vscode.Uri) => {
+            const fileUri = uri || vscode.window.activeTextEditor?.document.uri;
+            if (!fileUri) {
+                vscode.window.showInformationMessage('Antigravity: no file selected.');
+                return;
+            }
+            await provider.addFileContext(fileUri);
+        }),
+
+        vscode.commands.registerCommand('antigravity.addFolderToChat', async (uri?: vscode.Uri) => {
+            if (!uri) {
+                vscode.window.showInformationMessage('Antigravity: no folder selected.');
+                return;
+            }
+            await provider.addFolderContext(uri);
+        }),
     );
 }
 
