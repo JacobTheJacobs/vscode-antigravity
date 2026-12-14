@@ -7,6 +7,9 @@ import { filterSlashCommands } from './slashCommands';
 import { parseAnnotationTitle, pickTitle } from './titles';
 import { parseQuota, supportsUsage } from './quota';
 import { LEAN_EFFORT, chatEnv } from './lean';
+import { ParsedModel, parseModels, modelIds, modelLabelMap, modelEncodesEffort } from './models';
+
+export { ParsedModel };
 
 const IS_WIN = process.platform === 'win32';
 
@@ -25,66 +28,6 @@ function annotationsDir(): string {
 function brainDir(): string {
     const home = (IS_WIN ? process.env.USERPROFILE : process.env.HOME) || homedir();
     return path.join(home, '.gemini', 'antigravity-cli', 'brain');
-}
-
-export interface ParsedModel {
-    id: string;
-    label: string;
-}
-
-/**
- * `agy models` prints two tab-separated columns: the id agy accepts after
- * `--model`, then the name it shows humans.
- *
- *     gemini-3.6-flash-high<TAB>Gemini 3.6 Flash (High)
- *
- * The label column is newer than this extension. The old header filter dropped
- * every line containing whitespace — a tab is whitespace, so the whole list
- * vanished and the picker said "No models available". Split the columns instead:
- * the id is what we spawn with, the label is what we paint.
- */
-function parseModels(output: string): ParsedModel[] {
-    return output
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .map((line) => line.replace(/^[-*•]\s*/, ''))
-        .filter((line) => line.length > 0)
-        .filter((line) => !/^available models:?$/i.test(line))
-        .map((line) => {
-            // Tab first; two-or-more spaces is the fallback for a column layout
-            // padded with spaces. A single space never splits — it would cut a
-            // one-column line in half.
-            const split = /\t|\s{2,}/.exec(line);
-            const id = split ? line.slice(0, split.index).trim() : line;
-            const label = split ? line.slice(split.index + split[0].length).trim() : '';
-            return { id, label };
-        })
-        .filter((m) => m.id.length > 0 && !/\s/.test(m.id));
-}
-
-/** Ids alone, for the paths that only care what to pass to `--model`. */
-function modelIds(models: ParsedModel[]): string[] {
-    return models.map((m) => m.id);
-}
-
-/** Id-to-name map for the panel; ids without a name are simply absent. */
-function modelLabelMap(models: ParsedModel[]): Record<string, string> {
-    const map: Record<string, string> = {};
-    for (const m of models) {
-        if (m.label) map[m.id] = m.label;
-    }
-    return map;
-}
-
-function modelEncodesEffort(model: string): boolean {
-    const m = model.trim();
-    if (!m) return false;
-    return (
-        /\((?:low|medium|high|xhigh|max|thinking)\)$/i.test(m) ||
-        /-(?:low|medium|high|xhigh|max|thinking)$/i.test(m) ||
-        /^claude-/i.test(m) ||
-        /^gpt-/i.test(m)
-    );
 }
 
 function validateMode(mode: string): string {

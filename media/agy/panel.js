@@ -1857,8 +1857,13 @@
   }
 
   /* Mirrors modelEncodesEffort on the host: these never get --effort. */
+  function isOrchestratorModel(id) {
+    const m = String(id || "").trim();
+    return /(?:^|-)orchestrator(?:$|-)/i.test(m) || /^orchestrator(?:\s*\(|$)/i.test(m);
+  }
+
   function modelOwnsEffort(id) {
-    return /-(low|medium|high|xhigh|max|thinking)$/i.test(id) || /^(claude|gpt)-/i.test(id);
+    return isOrchestratorModel(id) || /-(low|medium|high|xhigh|max|thinking)$/i.test(id) || /^(claude|gpt)-/i.test(id);
   }
 
   function familyMode() {

@@ -44,6 +44,18 @@ eq('auto-compact values', ['100K', '0.5m', '80%', '90000', 'off', '', '0', 'x1',
   '100K,0.5M,80%,90000,-,-,-,-,-');
 eq('an exported value wins', chatEnv({ [VAR]: '800K' }, '100K')[VAR], '800K');
 
+/* ---------- models & --effort gating ---------- */
+const { parseModels, isOrchestratorModel, modelEncodesEffort } = require(path.join(root, 'out', 'agy', 'models.js'));
+eq('orchestrator slugs detected',
+  ['gemini-pro-orchestrator-neon', 'gemini-pro-orchestrator', 'gemini-pro-orchestrator-argon', 'gemini-4-neon-high', 'gemini-4-neon', ''].map(isOrchestratorModel).join(),
+  'true,true,true,false,false,false');
+eq('modelEncodesEffort excludes --effort for orchestrator',
+  ['gemini-pro-orchestrator-neon', 'gemini-pro-orchestrator', 'gemini-4-neon-high', 'claude-opus-5-5', 'gemini-4-neon', ''].map(modelEncodesEffort).join(),
+  'true,true,true,true,false,false');
+const parsedModels = parseModels('gemini-pro-orchestrator-neon\tOrchestrator (Neon)\ngemini-4-neon-high\tGemini 4 Neon (High)\n');
+eq('parseModels parses id and label', parsedModels.map((m) => `${m.id}=${m.label}`).join('|'),
+  'gemini-pro-orchestrator-neon=Orchestrator (Neon)|gemini-4-neon-high=Gemini 4 Neon (High)');
+
 /* ---------- panel suites ---------- */
 const candidates = [
   process.env.CHROME, 'google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser', 'microsoft-edge',

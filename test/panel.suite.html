@@ -473,6 +473,25 @@
     return document.querySelectorAll('.replay-head, .turn.replayed').length;
   }, 0);
 
+  log.push('— orchestrator effort gating —');
+
+  check('selecting orchestrator disables generic effort slider', () => {
+    reset();
+    document.getElementById('modelBtn').click();
+    __reply({
+      type:'models',
+      models:['gemini-pro-orchestrator-neon', 'gemini-4-neon-high'],
+      modelLabels:{'gemini-pro-orchestrator-neon':'Orchestrator (Neon)', 'gemini-4-neon-high':'Gemini 4 Neon (High)'},
+      current:'gemini-pro-orchestrator-neon',
+      open:true,
+    });
+    const effortRow = rows().filter(x => (x.querySelector('.name')||{}).textContent === 'Effort')[0];
+    const ok = !!(effortRow && effortRow.querySelector('.slider.disabled')) + ' ' +
+      ((effortRow && effortRow.querySelector('.meta') || {}).textContent || '');
+    document.body.click();
+    return ok;
+  }, 'true set by model');
+
   const out = document.createElement('pre');
   out.id = 'result';
   out.style.cssText = 'position:fixed;left:450px;top:0;color:#0f0;font:11px monospace;margin:0;white-space:pre-wrap;width:640px';
