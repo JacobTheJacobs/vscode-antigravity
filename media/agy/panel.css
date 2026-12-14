@@ -410,6 +410,27 @@ body {
   opacity: 0.75;
 }
 
+.replay-more {
+  display: block;
+  margin: 4px 0 8px var(--ag-turn-indent);
+  padding: 4px 10px;
+  font: inherit;
+  font-size: 11px;
+  color: var(--muted);
+  background: var(--ctl-fill);
+  border: 1px solid var(--hairline);
+  border-radius: 6px;
+  cursor: pointer;
+}
+.replay-more:hover:not(:disabled) {
+  color: var(--fg);
+  border-color: var(--border);
+}
+.replay-more:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
 .turn.replayed { opacity: 0.62; }
 .turn.replayed .bubble { background: transparent; }
 
