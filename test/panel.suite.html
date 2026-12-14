@@ -492,6 +492,123 @@
     return ok;
   }, 'true set by model');
 
+  log.push('— orchestrator planner & executor controls —');
+
+  const seedOrchModes = (open) => {
+    __reply({
+      type: 'modes',
+      mode: '',
+      effort: 'high',
+      sandbox: false,
+      tools: false,
+      folders: 0,
+      open,
+      orchestrator: {
+        supported: true,
+        planner: '',
+        executor: '',
+        cliPlanner: 'Gemini 4 Neon (Low)',
+        cliExecutor: '',
+      },
+    });
+  };
+
+  check('collapses orchestrator variants into one Orchestrator row and lists all non-orchestrator families in Planner/Executor', () => {
+    reset();
+    seedOrchModes();
+    document.getElementById('modelBtn').click();
+    __reply({
+      type: 'models',
+      models: [
+        'gemini-pro-orchestrator-neon',
+        'gemini-pro-orchestrator',
+        'gemini-pro-orchestrator-argon',
+        'gemini-4-neon-low',
+        'gemini-4-neon-high',
+        'claude-opus-5-5',
+      ],
+      modelLabels: {
+        'gemini-pro-orchestrator-neon': 'Orchestrator (Neon)',
+        'gemini-pro-orchestrator': 'Orchestrator (Carbon)',
+        'gemini-pro-orchestrator-argon': 'Orchestrator (Argon)',
+        'gemini-4-neon-low': 'Gemini 4 Neon (Low)',
+        'gemini-4-neon-high': 'Gemini 4 Neon (High)',
+        'claude-opus-5-5': 'Claude Opus 5.5',
+      },
+      current: 'gemini-pro-orchestrator-neon',
+      open: true,
+    });
+    const names = rows().map(x => (x.querySelector('.name') || {}).textContent || '');
+    const orchCount = names.filter(n => n === 'Orchestrator').length;
+    const pSel = P().querySelector('select[data-role="planner"]');
+    const eSel = P().querySelector('select[data-role="executor"]');
+    const pOpts = pSel ? [].map.call(pSel.options, o => o.value).join(',') : '';
+    const eOpts = eSel ? [].map.call(eSel.options, o => o.value).join(',') : '';
+    const nestedButtons = P().querySelectorAll('button button').length;
+    document.body.click();
+    return `${orchCount} | ${names.includes('Planner')} ${names.includes('Executor')} | ${pOpts} | ${eOpts} | nested=${nestedButtons}`;
+  }, '1 | true true | ,gemini-4-neon,claude-opus-5-5 | ,gemini-4-neon,claude-opus-5-5 | nested=0');
+
+  check('changing Planner select and Planner/Executor sliders posts setOrchestrator and updates #effortBtn and model chip', () => {
+    reset();
+    seedOrchModes();
+    __reply({
+      type: 'models',
+      models: [
+        'gemini-pro-orchestrator-neon',
+        'gemini-4-neon-low',
+        'gemini-4-neon-high',
+        'claude-opus-5-5',
+      ],
+      modelLabels: {
+        'gemini-pro-orchestrator-neon': 'Orchestrator (Neon)',
+        'gemini-4-neon-low': 'Gemini 4 Neon (Low)',
+        'gemini-4-neon-high': 'Gemini 4 Neon (High)',
+        'claude-opus-5-5': 'Claude Opus 5.5',
+      },
+      current: 'gemini-pro-orchestrator-neon',
+    });
+    document.getElementById('effortBtn').click();
+    seedOrchModes('effort');
+
+    window.__sent.length = 0;
+    const pSel = P().querySelector('select[data-role="planner"]');
+    pSel.value = 'gemini-4-neon';
+    pSel.dispatchEvent(new Event('change', { bubbles: true }));
+    const firstMsg = window.__sent.find(m => m.type === 'setOrchestrator');
+
+    const pSl = P().querySelector('[data-slider="planner"]');
+    pSl.focus();
+    pSl.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+    const secondMsg = window.__sent.filter(m => m.type === 'setOrchestrator').pop();
+
+    const eSel = P().querySelector('select[data-role="executor"]');
+    eSel.value = 'claude-opus-5-5';
+    eSel.dispatchEvent(new Event('change', { bubbles: true }));
+    const thirdMsg = window.__sent.filter(m => m.type === 'setOrchestrator').pop();
+    const execEffRow = rows().find(x => (x.querySelector('.name') || {}).textContent === 'Executor effort');
+    const eSlDisabled = !!(execEffRow && execEffRow.querySelector('.slider.disabled'));
+
+    const modelText = document.getElementById('modelBtn').textContent.trim();
+    const effText = document.getElementById('effortBtn').textContent.trim();
+    document.body.click();
+    return JSON.stringify([
+      firstMsg && [firstMsg.planner, firstMsg.plannerLabel],
+      secondMsg && [secondMsg.planner, secondMsg.plannerLabel],
+      thirdMsg && [thirdMsg.planner, thirdMsg.executor, thirdMsg.executorLabel],
+      eSlDisabled,
+      modelText,
+      effText,
+    ]);
+  }, JSON.stringify([
+    ['gemini-4-neon-low', 'Gemini 4 Neon (Low)'],
+    ['gemini-4-neon-high', 'Gemini 4 Neon (High)'],
+    ['gemini-4-neon-high', 'claude-opus-5-5', 'Claude Opus 5.5'],
+    true,
+    'Orchestrator High/Fixed',
+    'High/Fixed',
+  ]));
+
   const out = document.createElement('pre');
   out.id = 'result';
   out.style.cssText = 'position:fixed;left:450px;top:0;color:#0f0;font:11px monospace;margin:0;white-space:pre-wrap;width:640px';

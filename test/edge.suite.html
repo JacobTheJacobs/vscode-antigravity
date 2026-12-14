@@ -733,6 +733,25 @@
     return 'fired=' + window.__xss + ', imgs=' + document.querySelectorAll('.note img').length;
   }, 'fired=0, imgs=0');
 
+  check('orchestrator defaults and labels cannot inject in picker', () => {
+    reset(); window.__xss = 0;
+    __reply({
+      type:'modes', mode:'', effort:'high', sandbox:false, tools:false, folders:0,
+      orchestrator:{ supported:true, planner:'', executor:'', cliPlanner:XSS, cliExecutor:XSS }
+    });
+    __reply({
+      type:'models',
+      models:['gemini-pro-orchestrator-neon', 'gemini-4-neon-high'],
+      modelLabels:{'gemini-pro-orchestrator-neon':XSS, 'gemini-4-neon-high':XSS},
+      current:'gemini-pro-orchestrator-neon',
+      open:true
+    });
+    document.getElementById('modelBtn').click();
+    const ok = 'fired=' + window.__xss + ', imgs=' + P().querySelectorAll('img').length;
+    document.body.click();
+    return ok;
+  }, 'fired=0, imgs=0');
+
   /* ============ 12. NO SCRIPT ERRORS ============ */
 
   check('mashing Enter queues a line only once', () => {

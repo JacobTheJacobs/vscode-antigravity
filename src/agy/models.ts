@@ -66,3 +66,80 @@ export function modelEncodesEffort(model: string): boolean {
         /^gpt-/i.test(m)
     );
 }
+
+/** First agy release exposing orchestrator planner/executor via `--settings`. */
+const ORCHESTRATOR_SETTINGS_SINCE = [1, 5, 14];
+
+export function supportsOrchestratorSettings(version: string): boolean {
+    const m = /\d+\.\d+\.\d+/.exec(String(version || ''));
+    if (!m) return false;
+    const v = m[0].split('.').map(Number);
+    for (let i = 0; i < 3; i++) {
+        if (v[i] !== ORCHESTRATOR_SETTINGS_SINCE[i]) return v[i] > ORCHESTRATOR_SETTINGS_SINCE[i];
+    }
+    return true;
+}
+
+export function validateModelId(id: string): string {
+    const s = String(id || '').trim();
+    return s && !/\s/.test(s) ? s : '';
+}
+
+export interface OrchestratorOverrides {
+    planner?: string;
+    executor?: string;
+}
+
+/** Read-only parser for `~/.gemini/antigravity-cli/settings.json`'s `orchestrator` block. */
+export function readOrchestratorDefaults(settingsJsonText: string): OrchestratorOverrides {
+    const clean = String(settingsJsonText || '').replace(/^\uFEFF/, '').trim();
+    if (!clean) return {};
+    try {
+        const parsed = JSON.parse(clean);
+        const orch = parsed?.orchestrator;
+        if (!orch || typeof orch !== 'object') return {};
+        const planner = typeof orch.planner === 'string' ? orch.planner.trim() : '';
+        const executor = typeof orch.executor === 'string' ? orch.executor.trim() : '';
+        return {
+            ...(planner ? { planner } : {}),
+            ...(executor ? { executor } : {}),
+        };
+    } catch {
+        return {};
+    }
+}
+
+/** `agy` expects display labels (e.g. `"Gemini 4 Neon (Low)"`) under `settings.orchestrator`. */
+export function resolveModelSettingValue(
+    id: string,
+    storedLabel: string,
+    labels: Record<string, string>,
+): string | undefined {
+    const clean = id.trim();
+    if (!clean) return undefined;
+    return (labels[clean] || storedLabel || clean).trim() || undefined;
+}
+
+export interface BuildOrchestratorSettingsInput {
+    model: string;
+    planner: string;
+    executor: string;
+    plannerLabel?: string;
+    executorLabel?: string;
+    labels: Record<string, string>;
+    agyVersion: string;
+}
+
+/** Build the `--settings` JSON string for Orchestrator turns, or undefined when not applicable. */
+export function buildOrchestratorSettingsArg(input: BuildOrchestratorSettingsInput): string | undefined {
+    if (!isOrchestratorModel(input.model)) return undefined;
+    if (!supportsOrchestratorSettings(input.agyVersion)) return undefined;
+    const planner = resolveModelSettingValue(input.planner, input.plannerLabel || '', input.labels);
+    const executor = resolveModelSettingValue(input.executor, input.executorLabel || '', input.labels);
+    if (!planner && !executor) return undefined;
+    const orchestrator: OrchestratorOverrides = {};
+    if (planner) orchestrator.planner = planner;
+    if (executor) orchestrator.executor = executor;
+    return JSON.stringify({ orchestrator });
+}
+
