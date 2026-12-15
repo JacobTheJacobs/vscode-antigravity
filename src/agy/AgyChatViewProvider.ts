@@ -1,12 +1,20 @@
 import * as vscode from 'vscode';
 import { spawn, ChildProcess } from 'node:child_process';
-import { promises as fs, existsSync } from 'node:fs';
+import { createReadStream, promises as fs, existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import * as path from 'node:path';
+import * as readline from 'node:readline';
 import { filterSlashCommands } from './slashCommands';
 import { parseAnnotationTitle, pickTitle } from './titles';
 import { parseQuota, supportsUsage } from './quota';
 import { LEAN_EFFORT, chatEnv } from './lean';
+import {
+    createTranscriptAccumulator,
+    DEFAULT_REPLAY_PAGE_SIZE,
+    extractTitleFromLine,
+    ParsedTranscript,
+    sliceReplayPage,
+} from './transcript';
 
 const IS_WIN = process.platform === 'win32';
 
@@ -256,12 +264,7 @@ export class ConversationRepository {
     public getSavedTurns(id: string): CachedTurn[] {
         if (!id) return [];
         const store = this.workspaceState.get<Record<string, CachedConversation>>('antigravity.conversations', {});
-        const item = store[id];
-        if (item) {
-            item.lastAccessedAt = Date.now();
-            return item.turns || [];
-        }
-        return [];
+        return store[id]?.turns || [];
     }
 
     public getTitle(id: string): string {
@@ -324,6 +327,8 @@ export class AgyChatViewProvider implements vscode.WebviewViewProvider {
     /** Set once the probe finds an agy that has `agy usage`. */
     private canReadQuota = false;
     private quotaChild?: ChildProcess;
+    private replayCache?: { id: string; file: string; mtimeMs: number; parsed: ParsedTranscript };
+    private titleCache = new Map<string, string>();
 
     constructor(private readonly context: vscode.ExtensionContext) {
         this.repository = new ConversationRepository(context.workspaceState);
@@ -392,6 +397,7 @@ export class AgyChatViewProvider implements vscode.WebviewViewProvider {
         this.conversationId = id;
         this.started = false;
         this.compactSummary = '';
+        this.replayCache = undefined;
         this.post({ type: 'resumed', id });
     }
 
@@ -637,39 +643,85 @@ export class AgyChatViewProvider implements vscode.WebviewViewProvider {
         }) || this.conversationTitle(id);
     }
 
-    private async conversationTitle(id: string): Promise<string> {
-        const file = path.join(brainDir(), id, '.system_generated', 'logs', 'transcript.jsonl');
-        let head = '';
-        try {
-            const handle = await fs.open(file, 'r');
+    private async resolveTranscriptFile(id: string, preferCompact = false): Promise<string | undefined> {
+        const logsDir = path.join(brainDir(), id, '.system_generated', 'logs');
+        const candidates = preferCompact
+            ? [path.join(logsDir, 'transcript.jsonl'), path.join(logsDir, 'transcript_full.jsonl')]
+            : [path.join(logsDir, 'transcript_full.jsonl'), path.join(logsDir, 'transcript.jsonl')];
+        for (const candidate of candidates) {
             try {
-                const buf = Buffer.alloc(64 * 1024);
-                const { bytesRead } = await handle.read(buf, 0, buf.length, 0);
-                head = buf.toString('utf8', 0, bytesRead);
-            } finally {
-                await handle.close();
+                await fs.access(candidate);
+                return candidate;
+            } catch {
+                /* try next */
+            }
+        }
+        return undefined;
+    }
+
+    private async conversationTitle(id: string): Promise<string> {
+        const cached = this.titleCache.get(id);
+        if (cached) return cached;
+
+        const file = await this.resolveTranscriptFile(id, true);
+        if (!file) return '';
+
+        const stream = createReadStream(file, { encoding: 'utf8' });
+        const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+        try {
+            for await (const line of rl) {
+                const title = extractTitleFromLine(line);
+                if (title) {
+                    this.titleCache.set(id, title);
+                    return title;
+                }
             }
         } catch {
             return '';
+        } finally {
+            rl.close();
+            stream.destroy();
         }
-        let content = '';
-        for (const line of head.split(/\r?\n/)) {
-            const t = line.trim();
-            if (!t.startsWith('{')) continue;
-            let rec: { type?: string; content?: unknown };
-            try { rec = JSON.parse(t); } catch { continue; }
-            if (rec.type === 'USER_INPUT' && typeof rec.content === 'string') {
-                content = rec.content;
-                break;
-            }
-        }
-        if (!content) return '';
+        return '';
+    }
 
-        const m = /<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/.exec(content);
-        if (!m) return '';
-        const one = m[1].replace(/\s+/g, ' ').trim();
-        if (!one) return '';
-        return one.length > 90 ? one.slice(0, 89) + '…' : one;
+    private async loadTranscript(id: string): Promise<ParsedTranscript | undefined> {
+        const file = await this.resolveTranscriptFile(id, false);
+        if (!file) return undefined;
+
+        let mtimeMs = 0;
+        try {
+            mtimeMs = (await fs.stat(file)).mtimeMs;
+        } catch {
+            return undefined;
+        }
+
+        if (
+            this.replayCache &&
+            this.replayCache.id === id &&
+            this.replayCache.file === file &&
+            this.replayCache.mtimeMs === mtimeMs
+        ) {
+            return this.replayCache.parsed;
+        }
+
+        const acc = createTranscriptAccumulator();
+        const stream = createReadStream(file, { encoding: 'utf8' });
+        const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+        try {
+            for await (const line of rl) {
+                acc.pushLine(line);
+            }
+        } catch {
+            return undefined;
+        } finally {
+            rl.close();
+            stream.destroy();
+        }
+
+        const parsed = acc.finish();
+        this.replayCache = { id, file, mtimeMs, parsed };
+        return parsed;
     }
 
     private adoptConversation(run: ActiveRun, id: string): void {
@@ -697,58 +749,64 @@ export class AgyChatViewProvider implements vscode.WebviewViewProvider {
         }
     }
 
-    private async replayConversation(id: string): Promise<void> {
+    private async replayConversation(id: string, beforeIndex?: number): Promise<void> {
         if (!id) return;
-        const mine = this.repository.getSavedTurns(id);
-        if (mine.length) {
-            this.post({ type: 'replay', id, turns: mine, full: true });
+
+        const parsed = await this.loadTranscript(id);
+        if (parsed && parsed.turns.length > 0) {
+            const page = sliceReplayPage(parsed, beforeIndex, DEFAULT_REPLAY_PAGE_SIZE);
+            if (beforeIndex !== undefined && page.turns.length === 0) return;
+            const known = !!this.repository.getTitle(id);
+            this.post({
+                type: 'replay',
+                id,
+                turns: page.turns,
+                full: page.full,
+                origin: known ? 'panel' : 'terminal',
+                hasMore: page.hasMore,
+                startIndex: page.startIndex,
+                totalTurns: page.totalTurns,
+                prepend: beforeIndex !== undefined,
+            });
             return;
         }
 
-        const file = path.join(brainDir(), id, '.system_generated', 'logs', 'transcript.jsonl');
-        const turns: { role: string; text: string }[] = [];
-        let raw = '';
-        try { raw = await fs.readFile(file, 'utf8'); } catch { return; }
-
-        for (const line of raw.split(/\r?\n/)) {
-            const t = line.trim();
-            if (!t.startsWith('{')) continue;
-            let rec: { type?: string; content?: unknown; tool_calls?: unknown };
-            try { rec = JSON.parse(t); } catch { continue; }
-
-            if (rec.type === 'USER_INPUT' && typeof rec.content === 'string') {
-                const m = /<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/.exec(rec.content);
-                const text = (m ? m[1] : rec.content).replace(/\s+/g, ' ').trim();
-                if (text) turns.push({ role: 'user', text });
-            } else if (rec.type === 'PLANNER_RESPONSE' && Array.isArray(rec.tool_calls)) {
-                for (const call of rec.tool_calls as { name?: string }[]) {
-                    if (call && call.name) turns.push({ role: 'tool', text: String(call.name) });
-                }
-            }
-            if (turns.length >= 200) break;
-        }
-        if (turns.length) {
-            const known = !!this.repository.getTitle(id);
-            this.post({ type: 'replay', id, turns, origin: known ? 'panel' : 'terminal' });
+        if (beforeIndex !== undefined) return;
+        const mine = this.repository.getSavedTurns(id);
+        if (mine.length) {
+            this.post({ type: 'replay', id, turns: mine, full: true });
         }
     }
 
-    private async listSessions(requestId?: string): Promise<void> {
+    private async listSessions(requestId?: string, offset = 0, limit = 50): Promise<void> {
         const files = await this.conversationFilesAsync();
         const found: { id: string; mtime: number }[] = [];
         for (const f of files) {
             try {
-                found.push({ id: path.basename(f).replace(/\.db$/, ''), mtime: (await fs.stat(f)).mtimeMs });
+                const dbMtime = (await fs.stat(f)).mtimeMs;
+                const walMtime = await fs.stat(f + '-wal').then((s) => s.mtimeMs).catch(() => 0);
+                found.push({ id: path.basename(f).replace(/\.db$/, ''), mtime: Math.max(dbMtime, walMtime) });
             } catch {
                 /* skip */
             }
         }
-        // Titles only for the rows shown: each one can mean reading a transcript.
-        const recent = found.sort((a, b) => b.mtime - a.mtime).slice(0, 30);
-        const sessions = await Promise.all(recent.map(async (e) => (
+        found.sort((a, b) => b.mtime - a.mtime);
+        const safeOffset = Math.max(0, Math.floor(offset));
+        const safeLimit = Math.max(1, Math.min(100, Math.floor(limit)));
+        // Titles only for the slice shown: each one can mean reading a transcript.
+        const page = found.slice(safeOffset, safeOffset + safeLimit);
+        const sessions = await Promise.all(page.map(async (e) => (
             { ...e, title: await this.sessionTitle(e.id) || 'Untitled conversation' }
         )));
-        this.post({ type: 'sessions', sessions, current: this.conversationId, requestId });
+        this.post({
+            type: 'sessions',
+            sessions,
+            current: this.conversationId,
+            offset: safeOffset,
+            total: found.length,
+            hasMore: safeOffset + page.length < found.length,
+            requestId,
+        });
     }
 
     private postModes(open?: unknown): void {
@@ -1066,7 +1124,18 @@ export class AgyChatViewProvider implements vscode.WebviewViewProvider {
         };
         view.webview.html = this.html(view.webview);
         view.webview.onDidReceiveMessage((msg) => this.onMessage(msg));
-        view.onDidDispose(() => { this.killActiveRun(); });
+        view.onDidDispose(() => {
+            void this.killActiveRun();
+            this.replayCache = undefined;
+            if (this.installDetectionTimer) {
+                clearInterval(this.installDetectionTimer);
+                this.installDetectionTimer = undefined;
+            }
+            if (this.quotaChild) {
+                try { this.quotaChild.kill(); } catch { /* best effort */ }
+                this.quotaChild = undefined;
+            }
+        });
     }
 
     private async onMessage(msg: any): Promise<void> {
@@ -1214,8 +1283,16 @@ export class AgyChatViewProvider implements vscode.WebviewViewProvider {
                 });
                 break;
             case 'listSessions':
-                await this.listSessions(reqId);
+                await this.listSessions(reqId, Number(msg.offset) || 0);
                 break;
+            case 'loadMoreHistory': {
+                const id = validateSessionId(String(msg.id || ''));
+                const before = Number(msg.beforeIndex);
+                if (id && id === this.conversationId && Number.isInteger(before) && before > 0) {
+                    await this.replayConversation(id, before);
+                }
+                break;
+            }
             case 'resumeSession': {
                 const id = validateSessionId(String(msg.id || ''));
                 if (id) {
