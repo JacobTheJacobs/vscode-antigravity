@@ -126,6 +126,50 @@ eq('buildOrchestratorSettingsArg resolves labels and guards non-orchestrator/old
     undefined,
     undefined,
   ]));
+/* ---------- transcript replay & pagination ---------- */
+const { extractUserPrompt, parseTranscriptLines, sliceReplayPage, extractFirstUserTitle } = require(path.join(root, 'out', 'agy', 'transcript.js'));
+eq('extractUserPrompt preserves newlines', extractUserPrompt('<ADDITIONAL_METADATA>x</ADDITIONAL_METADATA><USER_REQUEST>line 1\n\nline 2</USER_REQUEST>'), 'line 1\n\nline 2');
+eq('extractUserPrompt strips /compact wrapper', extractUserPrompt('<USER_REQUEST><previous_conversation_summary>\nsummary here\n</previous_conversation_summary>\n\nThis conversation continues from the summary above.\n\nnext prompt</USER_REQUEST>'), 'next prompt');
+
+const parsedMixed = parseTranscriptLines([
+  'not json',
+  JSON.stringify({ type: 'GENERIC', content: 'ignored' }),
+  JSON.stringify({ type: 'USER_INPUT', content: '<USER_REQUEST>first\nprompt</USER_REQUEST>' }),
+  JSON.stringify({ type: 'PLANNER_RESPONSE', content: 'Let me check.', tool_calls: [{ name: 'view_file' }, { name: 'grep_search' }] }),
+  JSON.stringify({ type: 'PLANNER_RESPONSE', content: 'Done.' }),
+  JSON.stringify({ type: 'ERROR_MESSAGE', error: 'rate limited' }),
+]);
+eq('parseTranscriptLines turns count', parsedMixed.turns.length, 6);
+eq('parseTranscriptLines preserves role order', parsedMixed.turns.map((x) => `${x.role}:${x.text}`).join('|'),
+  'user:first\nprompt|assistant:Let me check.|tool:view_file|tool:grep_search|assistant:Done.|error:rate limited');
+eq('parseTranscriptLines detects assistant content', parsedMixed.hasAssistantText, true);
+
+const parsedLegacy = parseTranscriptLines([
+  JSON.stringify({ type: 'USER_INPUT', content: '<USER_REQUEST>hi</USER_REQUEST>' }),
+  JSON.stringify({ type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'list_dir' }] }),
+]);
+eq('legacy tool-only sets hasAssistantText false', parsedLegacy.hasAssistantText, false);
+eq('legacy sliceReplayPage marks full=false', sliceReplayPage(parsedLegacy).full, false);
+
+const manyTurns = {
+  turns: Array.from({ length: 500 }, (_, i) => ({ role: 'user', text: 't' + i })),
+  hasAssistantText: true,
+  hasPlannerResponses: true,
+};
+const page1 = sliceReplayPage(manyTurns, undefined, 200);
+eq('tail page1 range', `${page1.startIndex}-${page1.turns.length}-${page1.hasMore}`, '300-200-true');
+eq('tail page1 first/last', `${page1.turns[0].text}..${page1.turns[199].text}`, 't300..t499');
+const page2 = sliceReplayPage(manyTurns, page1.startIndex, 200);
+eq('tail page2 range', `${page2.startIndex}-${page2.turns.length}-${page2.hasMore}`, '100-200-true');
+const page3 = sliceReplayPage(manyTurns, page2.startIndex, 200);
+eq('tail page3 range', `${page3.startIndex}-${page3.turns.length}-${page3.hasMore}`, '0-100-false');
+eq('tail page3 first', page3.turns[0].text, 't0');
+
+const paddedLines = [
+  JSON.stringify({ type: 'GENERIC', content: 'z'.repeat(80000) }),
+  JSON.stringify({ type: 'USER_INPUT', content: '<USER_REQUEST>past\n64kb</USER_REQUEST>' }),
+];
+eq('extractFirstUserTitle scans past 64KB', extractFirstUserTitle(paddedLines), 'past 64kb');
 
 /* ---------- panel suites ---------- */
 const candidates = [

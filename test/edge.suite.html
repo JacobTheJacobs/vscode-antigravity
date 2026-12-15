@@ -158,6 +158,16 @@
     return 'fired=' + window.__xss + ', imgs=' + L().querySelectorAll('img').length;
   }, 'fired=0, imgs=0');
 
+  check('replayed assistant, tool, and error turns cannot inject', () => {
+    reset(); window.__xss = 0;
+    __reply({type:'replay', id:'xss', full:true, turns:[
+      {role:'assistant', text: XSS},
+      {role:'tool', text: XSS},
+      {role:'error', text: XSS},
+    ]});
+    return 'fired=' + window.__xss + ', onerror=' + L().querySelectorAll('img[onerror]').length;
+  }, 'fired=0, onerror=0');
+
   check('a model id cannot inject', () => {
     reset(); window.__xss = 0;
     __reply({type:'models', models:[XSS], current:'', open:true});

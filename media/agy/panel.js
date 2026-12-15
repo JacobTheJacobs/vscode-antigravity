@@ -24,6 +24,9 @@
   let busy = false;
   let connected = false;
   let elapsedTimer = null;
+  let replayId = "";
+  let replayStartIndex = 0;
+  let loadedSessions = [];
 
 
   function doConnect() {
@@ -390,6 +393,14 @@
   }
 
   log.addEventListener("click", (e) => {
+    const moreBtn = e.target.closest('[data-act="load-older"]');
+    if (moreBtn) {
+      if (moreBtn.disabled || !replayId || replayStartIndex <= 0) return;
+      moreBtn.disabled = true;
+      moreBtn.textContent = "Loading older messages…";
+      vscode.postMessage({ type: "loadMoreHistory", id: replayId, beforeIndex: replayStartIndex });
+      return;
+    }
     if (e.target.closest('[data-act="connect"]')) { doConnect(); return; }
     if (e.target.closest('[data-act="install"]')) {
       vscode.postMessage({ type: "installAgy" });
@@ -1169,30 +1180,104 @@
         break;
       }
       case "replay": {
-        // The prompts and tool calls agy kept. Its own answers are not in the
-        // transcript, so the panel says so rather than implying an empty
-        // conversation.
-        clearEmpty();
-        const head = document.createElement("div");
-        head.className = "replay-head";
-        head.textContent = "Earlier in this conversation";
-        log.appendChild(head);
-        (msg.turns || []).forEach((t) => {
-          if (t.role === "user") {
-            addTurn("user", t.text).parentElement.classList.add("replayed");
-          } else if (t.role === "assistant") {
-            const b = addTurn("assistant", null);
-            b.innerHTML = window.AgyMarkdown.render(t.text);
-            b.parentElement.classList.add("replayed");
-          } else {
-            const row = document.createElement("div");
-            row.className = "turn tool replayed";
-            row.dataset.state = "done";
-            row.innerHTML = '<div class="role"><span class="toolname"></span></div>';
-            row.querySelector(".toolname").textContent = t.text;
-            log.appendChild(row);
+        const formatOlderLabel = (n) => "Load older messages (" + n.toLocaleString() + " earlier)";
+        const buildReplayTurn = (t) => {
+          const text = String((t && t.text) || "");
+          if (t && t.role === "user") {
+            const turn = document.createElement("div");
+            turn.className = "turn user replayed";
+            const label = document.createElement("div");
+            label.className = "role";
+            label.textContent = "You";
+            const bubble = document.createElement("div");
+            bubble.className = "bubble";
+            turn.dataset.raw = text;
+            turn.append(label, bubble);
+            renderUserPrompt(bubble, text);
+            return turn;
           }
-        });
+          if (t && t.role === "assistant") {
+            const turn = document.createElement("div");
+            turn.className = "turn assistant replayed";
+            const label = document.createElement("div");
+            label.className = "role";
+            label.textContent = "Antigravity";
+            const bubble = document.createElement("div");
+            bubble.className = "bubble";
+            bubble.innerHTML = window.AgyMarkdown.render(text);
+            turn.dataset.raw = text;
+            turn.append(label, bubble);
+            addCopyAction(bubble, text);
+            return turn;
+          }
+          if (t && t.role === "error") {
+            const turn = document.createElement("div");
+            turn.className = "turn error replayed";
+            const label = document.createElement("div");
+            label.className = "role";
+            label.textContent = "Error";
+            const bubble = document.createElement("div");
+            bubble.className = "bubble";
+            bubble.textContent = text;
+            turn.dataset.raw = text;
+            turn.append(label, bubble);
+            return turn;
+          }
+          const row = document.createElement("div");
+          row.className = "turn tool replayed";
+          row.dataset.state = "done";
+          row.innerHTML = '<div class="role"><span class="toolname"></span></div>';
+          row.querySelector(".toolname").textContent = text;
+          return row;
+        };
+
+        const turns = msg.turns || [];
+        if (msg.prepend) {
+          if (msg.id && replayId && msg.id !== replayId) break;
+          const prevHeight = log.scrollHeight;
+          const prevTop = log.scrollTop;
+          const frag = document.createDocumentFragment();
+          for (const t of turns) frag.appendChild(buildReplayTurn(t));
+          const moreBtn = log.querySelector(".replay-more");
+          const head = log.querySelector(".replay-head");
+          const anchor = moreBtn ? moreBtn.nextSibling : (head ? head.nextSibling : log.firstChild);
+          log.insertBefore(frag, anchor);
+          replayStartIndex = typeof msg.startIndex === "number" ? msg.startIndex : 0;
+          if (msg.hasMore && replayStartIndex > 0) {
+            if (moreBtn) {
+              moreBtn.disabled = false;
+              moreBtn.textContent = formatOlderLabel(replayStartIndex);
+            }
+          } else if (moreBtn) {
+            moreBtn.remove();
+          }
+          log.scrollTop = prevTop + (log.scrollHeight - prevHeight);
+          break;
+        }
+
+        clearEmpty();
+        replayId = msg.id || "";
+        replayStartIndex = typeof msg.startIndex === "number" ? msg.startIndex : 0;
+        log.querySelectorAll(".replay-more, .replay-note").forEach((el) => el.remove());
+
+        let head = log.querySelector(".replay-head");
+        if (!head) {
+          head = document.createElement("div");
+          head.className = "replay-head";
+          head.textContent = "Earlier in this conversation";
+          log.appendChild(head);
+        }
+        if (msg.hasMore && replayStartIndex > 0) {
+          const moreBtn = document.createElement("button");
+          moreBtn.type = "button";
+          moreBtn.className = "replay-more";
+          moreBtn.dataset.act = "load-older";
+          moreBtn.textContent = formatOlderLabel(replayStartIndex);
+          log.appendChild(moreBtn);
+        }
+        const frag = document.createDocumentFragment();
+        for (const t of turns) frag.appendChild(buildReplayTurn(t));
+        log.appendChild(frag);
         // Only say what is missing when something IS missing. A full replay
         // needs no apology.
         if (!msg.full) {
@@ -1330,8 +1415,21 @@
           meta: i === 0 ? "cwd" : "--add-dir",
         })));
         break;
-      case "sessions":
-        openPicker("Past conversations", (msg.sessions || []).map((s) => ({
+      case "sessions": {
+        const incoming = msg.sessions || [];
+        if (msg.offset > 0) {
+          const seen = new Set(loadedSessions.map((s) => s.id));
+          for (const s of incoming) {
+            if (!seen.has(s.id)) {
+              seen.add(s.id);
+              loadedSessions.push(s);
+            }
+          }
+        } else {
+          loadedSessions = incoming.slice();
+        }
+        const prevScroll = pickerTop && !pickerTop.hidden ? pickerTop.scrollTop : 0;
+        const rows = loadedSessions.map((s) => ({
           act: "session", value: s.id,
           // The prompt it opened with, which is what anyone scanning this list
           // is actually looking for. Twenty rows of "Today 5:42 PM / started in
@@ -1339,8 +1437,20 @@
           name: s.title || "Untitled conversation",
           meta: when(s.mtime),
           on: s.id === msg.current,
-        })));
+        }));
+        if (msg.hasMore) {
+          const remaining = typeof msg.total === "number" ? Math.max(0, msg.total - loadedSessions.length) : 0;
+          rows.push({
+            act: "moreSessions",
+            value: String(loadedSessions.length),
+            name: "Show older conversations…",
+            meta: remaining ? remaining + " more" : "",
+          });
+        }
+        openPicker("Past conversations", rows, "past");
+        if (msg.offset > 0 && pickerTop) pickerTop.scrollTop = prevScroll;
         break;
+      }
       case "slashCatalog":
         if (msg.commands && msg.commands.length) {
           cachedCommands = msg.commands;
@@ -1385,6 +1495,8 @@
         autosize();
         break;
       case "resumed":
+        replayId = msg.id || "";
+        replayStartIndex = 0;
         queued = [];
         paintQueue();
         toolRows = {};
@@ -2968,6 +3080,13 @@
     // A settings row is not a destination. Closing the menu on a stray click
     // near its slider threw away the menu the user was still adjusting.
     if (act === "noop") return;
+    if (act === "moreSessions") {
+      btn.disabled = true;
+      const nameEl = btn.querySelector(".name");
+      if (nameEl) nameEl.textContent = "Loading…";
+      vscode.postMessage({ type: "listSessions", offset: parseInt(value, 10) || 0 });
+      return;
+    }
     closePicker();
     if (act === "model") {
       chooseModel(value);

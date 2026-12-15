@@ -608,6 +608,55 @@
     'Orchestrator High/Fixed',
     'High/Fixed',
   ]));
+  check('replayed assistant turns carry raw markdown, copy button, and export', () => {
+    reset();
+    __reply({type:'replay', id:'a', full:true, turns:[
+      {role:'user', text:'line1\nline2'},
+      {role:'assistant', text:'A **mutex** guards shared state.'}]});
+    const aTurn = document.querySelector('.turn.assistant.replayed');
+    const uBubble = document.querySelector('.turn.user.replayed .bubble');
+    window.__sent.length = 0;
+    input.value = '/export';
+    input.dispatchEvent(new KeyboardEvent('keydown', { key:'Enter', bubbles:true, cancelable:true }));
+    const exp = window.__sent.find((m) => m.type === 'exportConversation');
+    return 'raw=' + (aTurn && aTurn.dataset.raw === 'A **mutex** guards shared state.') +
+      ', copy=' + document.querySelectorAll('.turn.assistant.replayed .turn-actions').length +
+      ', nl=' + (uBubble && uBubble.textContent === 'line1\nline2') +
+      ', exp=' + (!!exp && exp.markdown.indexOf('A **mutex**') >= 0);
+  }, 'raw=true, copy=1, nl=true, exp=true');
+
+  check('paged replay shows Load older button, posts loadMoreHistory, and prepends in order', () => {
+    reset();
+    __reply({type:'replay', id:'paged', full:true, hasMore:true, startIndex:120, totalTurns:122, turns:[
+      {role:'user', text:'new-q'},
+      {role:'assistant', text:'new-a'}]});
+    const btn = document.querySelector('.replay-more');
+    window.__sent.length = 0;
+    if (btn) btn.click();
+    const sent = JSON.stringify(window.__sent);
+    __reply({type:'replay', id:'paged', prepend:true, full:true, hasMore:false, startIndex:0, totalTurns:122, turns:[
+      {role:'user', text:'old-q'},
+      {role:'assistant', text:'old-a'}]});
+    const texts = [...document.querySelectorAll('.turn.replayed .bubble')].map((b) => b.textContent.trim());
+    return 'sent=' + sent +
+      ', heads=' + document.querySelectorAll('.replay-head').length +
+      ', moreLeft=' + document.querySelectorAll('.replay-more').length +
+      ', order=' + texts.join('|');
+  }, 'sent=[{"type":"loadMoreHistory","id":"paged","beforeIndex":120}], heads=1, moreLeft=0, order=old-q|old-a|new-q|new-a');
+
+  check('sessions pagination shows Show older row and requests next offset without closing', () => {
+    reset();
+    __reply({type:'sessions', offset:0, total:3, hasMore:true, current:'', sessions:[
+      {id:'s1', mtime:Date.now(), title:'First'}]});
+    const more = document.querySelector('#pickerTop .pick[data-act="moreSessions"]');
+    window.__sent.length = 0;
+    if (more) more.click();
+    const openBeforeReply = !document.getElementById('pickerTop').hidden;
+    __reply({type:'sessions', offset:1, total:2, hasMore:false, current:'', sessions:[
+      {id:'s2', mtime:Date.now()-60000, title:'Second'}]});
+    const names = [...document.querySelectorAll('#pickerTop .pick .name')].map((el) => el.textContent);
+    return 'sent=' + JSON.stringify(window.__sent) + ', open=' + openBeforeReply + ', names=' + names.join('|');
+  }, 'sent=[{"type":"listSessions","offset":1}], open=true, names=First|Second');
 
   const out = document.createElement('pre');
   out.id = 'result';
