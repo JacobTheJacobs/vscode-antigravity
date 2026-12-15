@@ -44,6 +44,88 @@ eq('auto-compact values', ['100K', '0.5m', '80%', '90000', 'off', '', '0', 'x1',
   '100K,0.5M,80%,90000,-,-,-,-,-');
 eq('an exported value wins', chatEnv({ [VAR]: '800K' }, '100K')[VAR], '800K');
 
+/* ---------- models & --effort gating ---------- */
+const {
+  parseModels,
+  isOrchestratorModel,
+  modelEncodesEffort,
+  supportsOrchestratorSettings,
+  readOrchestratorDefaults,
+  buildOrchestratorSettingsArg,
+} = require(path.join(root, 'out', 'agy', 'models.js'));
+eq('orchestrator slugs detected',
+  ['gemini-pro-orchestrator-neon', 'gemini-pro-orchestrator', 'gemini-pro-orchestrator-argon', 'gemini-4-neon-high', 'gemini-4-neon', ''].map(isOrchestratorModel).join(),
+  'true,true,true,false,false,false');
+eq('modelEncodesEffort excludes --effort for orchestrator',
+  ['gemini-pro-orchestrator-neon', 'gemini-pro-orchestrator', 'gemini-4-neon-high', 'claude-opus-5-5', 'gemini-4-neon', ''].map(modelEncodesEffort).join(),
+  'true,true,true,true,false,false');
+const parsedModels = parseModels('gemini-pro-orchestrator-neon\tOrchestrator (Neon)\ngemini-4-neon-high\tGemini 4 Neon (High)\n');
+eq('parseModels parses id and label', parsedModels.map((m) => `${m.id}=${m.label}`).join('|'),
+  'gemini-pro-orchestrator-neon=Orchestrator (Neon)|gemini-4-neon-high=Gemini 4 Neon (High)');
+
+eq('supportsOrchestratorSettings checks 1.5.14+',
+  ['1.5.30', '1.5.14', '1.5.13', '1.4.99', '2.0.0', ''].map(supportsOrchestratorSettings).join(),
+  'true,true,false,false,true,false');
+
+eq('readOrchestratorDefaults handles BOM, valid JSON, and malformed JSON',
+  JSON.stringify([
+    readOrchestratorDefaults('\uFEFF{"orchestrator":{"planner":"Gemini 4 Neon (High)","executor":"Claude Opus 5.5"}}'),
+    readOrchestratorDefaults('not valid json'),
+    readOrchestratorDefaults('{"orchestrator":{"planner":123,"executor":""}}'),
+  ]),
+  '[{"planner":"Gemini 4 Neon (High)","executor":"Claude Opus 5.5"},{},{}]');
+
+const orchLabels = {
+  'gemini-pro-orchestrator-neon': 'Orchestrator (Neon)',
+  'gemini-4-neon-low': 'Gemini 4 Neon (Low)',
+  'gemini-4-neon-high': 'Gemini 4 Neon (High)',
+  'claude-opus-5-5': 'Claude Opus 5.5',
+};
+eq('buildOrchestratorSettingsArg resolves labels and guards non-orchestrator/old CLI/unset',
+  JSON.stringify([
+    buildOrchestratorSettingsArg({
+      model: 'gemini-pro-orchestrator-neon',
+      planner: 'gemini-4-neon-low',
+      executor: 'claude-opus-5-5',
+      labels: orchLabels,
+      agyVersion: '1.5.30',
+    }),
+    buildOrchestratorSettingsArg({
+      model: 'gemini-pro-orchestrator-neon',
+      planner: 'gemini-4-neon-low',
+      executor: '',
+      labels: orchLabels,
+      agyVersion: '1.5.30',
+    }),
+    buildOrchestratorSettingsArg({
+      model: 'gemini-pro-orchestrator-neon',
+      planner: '',
+      executor: '',
+      labels: orchLabels,
+      agyVersion: '1.5.30',
+    }),
+    buildOrchestratorSettingsArg({
+      model: 'gemini-4-neon-high',
+      planner: 'gemini-4-neon-low',
+      executor: 'claude-opus-5-5',
+      labels: orchLabels,
+      agyVersion: '1.5.30',
+    }),
+    buildOrchestratorSettingsArg({
+      model: 'gemini-pro-orchestrator-neon',
+      planner: 'gemini-4-neon-low',
+      executor: 'claude-opus-5-5',
+      labels: orchLabels,
+      agyVersion: '1.5.13',
+    }),
+  ]),
+  JSON.stringify([
+    JSON.stringify({ orchestrator: { planner: 'Gemini 4 Neon (Low)', executor: 'Claude Opus 5.5' } }),
+    JSON.stringify({ orchestrator: { planner: 'Gemini 4 Neon (Low)' } }),
+    undefined,
+    undefined,
+    undefined,
+  ]));
 /* ---------- transcript replay & pagination ---------- */
 const { extractUserPrompt, parseTranscriptLines, sliceReplayPage, extractFirstUserTitle } = require(path.join(root, 'out', 'agy', 'transcript.js'));
 eq('extractUserPrompt preserves newlines', extractUserPrompt('<ADDITIONAL_METADATA>x</ADDITIONAL_METADATA><USER_REQUEST>line 1\n\nline 2</USER_REQUEST>'), 'line 1\n\nline 2');

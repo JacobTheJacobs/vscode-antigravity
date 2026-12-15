@@ -1353,6 +1353,15 @@
         currentSandbox = !!msg.sandbox;
         currentTools = !!msg.tools;
         extraFolders = msg.folders || 0;
+        if (msg.orchestrator && typeof msg.orchestrator === "object") {
+          orchState = {
+            supported: !!msg.orchestrator.supported,
+            planner: msg.orchestrator.planner || "",
+            executor: msg.orchestrator.executor || "",
+            cliPlanner: msg.orchestrator.cliPlanner || "",
+            cliExecutor: msg.orchestrator.cliExecutor || "",
+          };
+        }
         paintMode();
         paintEffort();
         // The chip owns ONE decision: how agy executes. Effort, sandbox and
@@ -1370,6 +1379,10 @@
         } else if (msg.open === "effort" || msg.open === "sandbox") {
           // One surface. Whether you arrive from the chip or from "/", the
           // control you want is a row you adjust in place.
+          openExecution();
+        } else if (picker && !picker.hidden && picker.dataset.kind === "model") {
+          openPicker("Model", modelRows(), "model");
+        } else if (picker && !picker.hidden && picker.dataset.kind === "effort") {
           openExecution();
         }
         break;
@@ -1693,8 +1706,13 @@
         tui: c.target === "session",
       };
       if (c.name === "/effort") {
-        row.act = "noop"; row.control = effortSliderHtml(); row.controlKind = "effort";
-        row.meta = effortText() || "Reasoning effort";
+        if (orchestratorControlsActive()) {
+          row.act = "openEffort"; row.value = "";
+          row.meta = orchestratorSummary() || "Configure Planner & Executor";
+        } else {
+          row.act = "noop"; row.control = effortSliderHtml(); row.controlKind = "effort";
+          row.meta = effortText() || "Reasoning effort";
+        }
       } else if (c.name === "/sandbox") {
         row.act = "noop"; row.control = toggleHtml("sandbox", currentSandbox);
         row.controlKind = "sandbox"; row.meta = "Sandboxed terminal access";
@@ -1747,6 +1765,7 @@
   let currentSandbox = false;
   let currentTools = false;
   let extraFolders = 0;
+  let orchState = { supported: false, planner: "", executor: "", cliPlanner: "", cliExecutor: "" };
 
   const MODE_LABEL = { "": "Auto", "plan": "Plan", "accept-edits": "Accept edits" };
 
@@ -1775,6 +1794,7 @@
      builds that print ids alone. */
   function shortModel(m) {
     if (!m) return "Default";
+    if (isOrchestratorModel(m)) return "Orchestrator";
     return familyLabel(m, splitModel(m).level);
   }
 
@@ -1795,7 +1815,18 @@
     const btn = document.getElementById("effortBtn");
     if (!btn) return;
     const t = document.getElementById("effortText");
-    if (t) t.textContent = effortText() || "Default";
+    if (t) {
+      t.textContent = effortText() || (orchestratorControlsActive() ? "Auto" : "Default");
+    }
+    if (isOrchestratorModel(currentModel)) {
+      const pText = orchState.planner ? (modelLabels[orchState.planner] || orchState.planner) : (orchState.cliPlanner || "Auto");
+      const eText = orchState.executor ? (modelLabels[orchState.executor] || orchState.executor) : (orchState.cliExecutor || "Auto");
+      btn.title = "Orchestrator · Planner: " + pText + " · Executor: " + eText;
+      const lvl = EFFORT_ORDER.indexOf(splitModel(roleEffectiveId("planner")).level);
+      btn.dataset.level = String(lvl < 0 ? 0 : Math.min(3, lvl + 1));
+      return;
+    }
+    btn.title = "";
     // The gauge fills to the level, so the setting reads without the word.
     const lvl = EFFORT_ORDER.indexOf(effortNow());
     btn.dataset.level = String(lvl < 0 ? 0 : Math.min(3, lvl + 1));
@@ -1827,11 +1858,13 @@
     if (from.nodeType !== to.nodeType || from.nodeName !== to.nodeName) { from.replaceWith(to); return; }
     if (from.nodeType !== 1) { from.nodeValue = to.nodeValue; return; }
     if (from.classList.contains("pressed")) return;   // a slider under the pointer
+    if (from.nodeName === "SELECT" && from === document.activeElement) return;
     for (const a of [...from.attributes]) if (!to.hasAttribute(a.name)) from.removeAttribute(a.name);
     for (const a of [...to.attributes]) if (from.getAttribute(a.name) !== a.value) from.setAttribute(a.name, a.value);
     const a = [...from.childNodes], b = [...to.childNodes];
-    if (a.length !== b.length) { from.replaceChildren(...b); return; }
-    a.forEach((n, i) => morph(n, b[i]));
+    if (a.length !== b.length) { from.replaceChildren(...b); }
+    else { a.forEach((n, i) => morph(n, b[i])); }
+    if (from.nodeName === "SELECT") from.value = to.value;
   }
 
   function morphHtml(el, html) {
@@ -1845,7 +1878,7 @@
     const target = anchorFor(k);
     if (!target) return;
     if (k === "model") hint = switchCost();
-    if (k === "model" && rows.length && !target.hidden && target.dataset.kind === k) {
+    if ((k === "model" || k === "effort") && rows.length && !target.hidden && target.dataset.kind === k) {
       morphHtml(target, '<div class="picker-head">' + esc(title) +
         (hint ? '<span class="picker-hint">' + esc(hint) + "</span>" : "") + "</div>" + rowsHtml(rows));
       return;
@@ -1868,9 +1901,11 @@
   }
 
   function rowHtml(r) {
+    const tag = r.interactive ? "div" : "button";
+    const typeAttr = r.interactive ? "" : ' type="button"';
     return (
-      '<button class="pick' + (r.on ? " on" : "") + (r.cmd ? " cmd" : "") + '" type="button" data-act="' +
-      esc(r.act) + '" data-value="' + esc(r.value) + '">' +
+      "<" + tag + ' class="pick' + (r.on ? " on" : "") + (r.cmd ? " cmd" : "") + (r.interactive ? " orch-row" : "") + '"' +
+      typeAttr + ' data-act="' + esc(r.act) + '" data-value="' + esc(r.value) + '">' +
       // r.icon is our own SVG constant, never model or file data, so it is
       // the one field inserted without escaping.
       (r.icon || "") +
@@ -1883,7 +1918,7 @@
         ? '<span class="rowcontrol" data-control="' + esc(r.controlKind || "") + '">' +
           r.control + "</span>"
         : "") +
-      "</button>"
+      "</" + tag + ">"
     );
   }
 
@@ -1969,8 +2004,13 @@
   }
 
   /* Mirrors modelEncodesEffort on the host: these never get --effort. */
+  function isOrchestratorModel(id) {
+    const m = String(id || "").trim();
+    return /(?:^|-)orchestrator(?:$|-)/i.test(m) || /^orchestrator(?:\s*\(|$)/i.test(m);
+  }
+
   function modelOwnsEffort(id) {
-    return /-(low|medium|high|xhigh|max|thinking)$/i.test(id) || /^(claude|gpt)-/i.test(id);
+    return isOrchestratorModel(id) || /-(low|medium|high|xhigh|max|thinking)$/i.test(id) || /^(claude|gpt)-/i.test(id);
   }
 
   function familyMode() {
@@ -1997,7 +2037,70 @@
   }
 
   /* "" when there is nothing worth saying (agy's default, or a fixed model). */
+  function orchestratorControlsActive() {
+    return isOrchestratorModel(currentModel) && !!orchState.supported;
+  }
+
+  function nonOrchestratorFamilies() {
+    return modelFamilies().filter((f) => !isOrchestratorModel(f.family));
+  }
+
+  function resolveModelId(value) {
+    const raw = String(value || "").trim();
+    if (!raw) return "";
+    if (models.includes(raw)) return raw;
+    const lower = raw.toLowerCase();
+    for (const [id, label] of Object.entries(modelLabels)) {
+      if (String(label || "").trim().toLowerCase() === lower) return id;
+    }
+    return "";
+  }
+
+  function roleEffectiveId(role) {
+    const chosen = orchState[role];
+    if (chosen) return chosen;
+    const cliVal = role === "planner" ? orchState.cliPlanner : orchState.cliExecutor;
+    return resolveModelId(cliVal);
+  }
+
+  function roleFamilyOf(role) {
+    const eff = roleEffectiveId(role);
+    if (!eff) return null;
+    const key = splitModel(eff).family;
+    return nonOrchestratorFamilies().find((f) => f.family === key) || null;
+  }
+
+  function roleEffortSteps(role) {
+    const f = roleFamilyOf(role);
+    return f && f.levels.length > 1 ? f.levels : null;
+  }
+
+  function roleEffortNow(role) {
+    const eff = roleEffectiveId(role);
+    return eff ? splitModel(eff).level : "";
+  }
+
+  function orchestratorEffortText() {
+    const fmt = (id) => {
+      if (!id) return "";
+      const lvl = splitModel(id).level;
+      return lvl ? (EFFORT_LABEL[lvl] || lvl) : "Fixed";
+    };
+    const p = fmt(orchState.planner);
+    const e = fmt(orchState.executor);
+    if (!p && !e) return "";
+    return (p || "Auto") + "/" + (e || "Auto");
+  }
+
+  function orchestratorSummary() {
+    const p = orchState.planner ? (modelLabels[orchState.planner] || shortModel(orchState.planner)) : (orchState.cliPlanner || "");
+    const e = orchState.executor ? (modelLabels[orchState.executor] || shortModel(orchState.executor)) : (orchState.cliExecutor || "");
+    if (!p && !e) return "Plan & execute";
+    return (p || "Auto") + " → " + (e || "Auto");
+  }
+
   function effortText() {
+    if (isOrchestratorModel(currentModel)) return orchestratorEffortText();
     const v = effortNow();
     return v ? EFFORT_LABEL[v] || v : "";
   }
@@ -2032,36 +2135,45 @@
   /* A real track with a knob you drag, not buttons in a row. Stops are small
      marks on the track; the knob is the thing you aim at and the thing that
      tells you where you are. */
-  function effortSliderHtml() {
-    const steps = effortSteps();
+  function renderEffortSlider(kind, ariaLabel, steps, currentLevel, disabledTitle) {
     if (!steps) {
       return '<span class="slider disabled" aria-disabled="true" ' +
-        'title="This model sets its own reasoning level" style="--pos:100%">' +
+        'title="' + esc(disabledTitle || "This model sets its own reasoning level") + '" style="--pos:100%">' +
         '<span class="slider-track"></span><span class="slider-knob"></span></span>';
     }
-    const i = Math.max(0, steps.indexOf(effortNow()));
+    const i = Math.max(0, steps.indexOf(currentLevel));
     const last = Math.max(1, steps.length - 1);
     const pct = (n) => (n / last) * 100 + "%";
     return (
-      '<span class="slider" data-slider="effort" role="slider" tabindex="0" ' +
-      'aria-label="Reasoning effort" aria-valuemin="0" aria-valuemax="' + (steps.length - 1) +
-      '" aria-valuenow="' + i + '" aria-valuetext="' + esc(EFFORT_LABEL[steps[i]]) +
+      '<span class="slider" data-slider="' + esc(kind) + '" role="slider" tabindex="0" ' +
+      'aria-label="' + esc(ariaLabel) + '" aria-valuemin="0" aria-valuemax="' + (steps.length - 1) +
+      '" aria-valuenow="' + i + '" aria-valuetext="' + esc(EFFORT_LABEL[steps[i]] || "") +
       '" style="--pos:' + pct(i) + '">' +
       '<span class="slider-track"></span><span class="slider-fill"></span>' +
       steps.map((v, n) =>
         '<span class="slider-dot" style="left:' + pct(n) + '" ' +
-        'data-effort="' + esc(v) + '" title="' + esc(EFFORT_LABEL[v]) + '"></span>'
+        'data-effort="' + esc(v) + '" title="' + esc(EFFORT_LABEL[v] || "") + '"></span>'
       ).join("") +
       '<span class="slider-knob"></span>' +
       "</span>"
     );
   }
 
+  function effortSliderHtml() {
+    return renderEffortSlider("effort", "Reasoning effort", effortSteps(), effortNow());
+  }
+
+  function sliderSteps(kind) {
+    if (kind === "planner" || kind === "executor") return roleEffortSteps(kind);
+    return effortSteps();
+  }
+
   /* Move the knob without touching the host. A drag crosses several stops and
      each one would otherwise be a round trip; the value is committed on
      release instead. */
   function paintSlider(el, idx) {
-    const steps = effortSteps();
+    const kind = el.dataset.slider || "effort";
+    const steps = sliderSteps(kind);
     if (!steps) return;
     const last = Math.max(1, steps.length - 1);
     el.style.setProperty("--pos", (idx / last) * 100 + "%");
@@ -2070,17 +2182,76 @@
     // The row names the value, the way Claude's menu does.
     const row = el.closest(".pick");
     const meta = row && row.querySelector(".meta");
-    if (meta && row.querySelector('[data-control="effort"]')) {
+    if (meta && row.querySelector("[data-control]")) {
       meta.textContent = EFFORT_LABEL[steps[idx]];
     }
   }
 
   function sliderIndex(el, clientX) {
-    const steps = effortSteps() || [""];
+    const steps = sliderSteps(el.dataset.slider || "effort") || [""];
     const r = el.getBoundingClientRect();
     const last = steps.length - 1;
     const t = Math.min(1, Math.max(0, (clientX - r.left) / (r.width || 1)));
     return Math.round(t * last);
+  }
+
+  function postOrchestratorState() {
+    vscode.postMessage({
+      type: "setOrchestrator",
+      planner: orchState.planner,
+      executor: orchState.executor,
+      plannerLabel: orchState.planner ? (modelLabels[orchState.planner] || "") : "",
+      executorLabel: orchState.executor ? (modelLabels[orchState.executor] || "") : "",
+    });
+  }
+
+  function refreshOpenOrchPicker() {
+    if (!picker || picker.hidden) return;
+    if (picker.dataset.kind === "model") openPicker("Model", modelRows(), "model");
+    else if (picker.dataset.kind === "effort") openExecution();
+  }
+
+  function pickRoleVariant(f, preferredLevel) {
+    if (!f) return "";
+    if (!f.levels.length) return f.ids[""] || "";
+    const want = EFFORT_ORDER.includes(preferredLevel) ? preferredLevel : "high";
+    if (f.ids[want]) return f.ids[want];
+    const wi = EFFORT_ORDER.indexOf(want);
+    let best = f.levels[0];
+    for (const l of f.levels) {
+      const d = Math.abs(EFFORT_ORDER.indexOf(l) - wi);
+      const bd = Math.abs(EFFORT_ORDER.indexOf(best) - wi);
+      if (d < bd || (d === bd && EFFORT_ORDER.indexOf(l) > EFFORT_ORDER.indexOf(best))) best = l;
+    }
+    return f.ids[best];
+  }
+
+  function chooseRoleFamily(role, familyKey) {
+    if (!familyKey) {
+      orchState[role] = "";
+    } else {
+      const f = nonOrchestratorFamilies().find((x) => x.family === familyKey);
+      if (!f) return;
+      const prevLevel = roleEffortNow(role) || "high";
+      orchState[role] = pickRoleVariant(f, prevLevel);
+    }
+    postOrchestratorState();
+    paintEffort();
+    refreshOpenOrchPicker();
+  }
+
+  function commitRoleEffort(role, idx) {
+    const f = roleFamilyOf(role);
+    const steps = f && f.levels;
+    if (!steps || !steps.length) return;
+    const level = steps[Math.max(0, Math.min(steps.length - 1, idx))];
+    const id = f.ids[level];
+    if (!id) return;
+    const wasAuto = !orchState[role];
+    orchState[role] = id;
+    postOrchestratorState();
+    paintEffort();
+    if (wasAuto) refreshOpenOrchPicker();
   }
 
   function commitEffort(idx) {
@@ -2100,9 +2271,18 @@
     paintEffort();
   }
 
+  function commitSlider(sl, idx) {
+    const kind = sl.dataset.slider || "effort";
+    if (kind === "planner" || kind === "executor") {
+      commitRoleEffort(kind, idx);
+    } else {
+      commitEffort(idx);
+    }
+  }
+
   document.addEventListener("pointerdown", (e) => {
-    const sl = e.target.closest('[data-slider="effort"]');
-    if (!sl) return;
+    const sl = e.target.closest("[data-slider]");
+    if (!sl || sl.classList.contains("disabled")) return;
     // Stop the row underneath from treating this as a click on itself.
     e.preventDefault();
     // Keep the drag when the pointer leaves the panel.
@@ -2127,7 +2307,7 @@
       document.removeEventListener("pointercancel", up);
       sl.classList.remove("dragging", "pressed");
       paintSlider(sl, idx);
-      commitEffort(idx);
+      commitSlider(sl, idx);
     };
     document.addEventListener("pointermove", move);
     document.addEventListener("pointerup", up);
@@ -2136,9 +2316,9 @@
 
   /* Arrow keys, because a slider that only responds to a mouse is not one. */
   document.addEventListener("keydown", (e) => {
-    const sl = e.target.closest && e.target.closest('[data-slider="effort"]');
-    if (!sl) return;
-    const steps = effortSteps();
+    const sl = e.target.closest && e.target.closest("[data-slider]");
+    if (!sl || sl.classList.contains("disabled")) return;
+    const steps = sliderSteps(sl.dataset.slider || "effort");
     if (!steps) return;
     const last = steps.length - 1;
     let idx = parseInt(sl.getAttribute("aria-valuenow"), 10) || 0;
@@ -2150,8 +2330,16 @@
     e.preventDefault();
     e.stopPropagation();      // Esc-to-stop lives on the same element chain
     paintSlider(sl, idx);
-    commitEffort(idx);
+    commitSlider(sl, idx);
   });
+
+  if (picker) {
+    picker.addEventListener("change", (e) => {
+      const sel = e.target.closest && e.target.closest("select.orch-select[data-role]");
+      if (!sel) return;
+      chooseRoleFamily(sel.dataset.role, sel.value);
+    });
+  }
 
   function toggleHtml(name, on) {
     return (
@@ -2543,6 +2731,53 @@
     };
   }
 
+  function roleSelectHtml(role, selectedFamily, fams) {
+    const options = ['<option value=""' + (!selectedFamily ? " selected" : "") + ">Auto</option>"]
+      .concat((fams || []).map((f) =>
+        '<option value="' + esc(f.family) + '"' + (selectedFamily === f.family ? " selected" : "") + ">" +
+        esc(f.label) + "</option>"
+      ));
+    return (
+      '<select class="orch-select" data-role="' + esc(role) + '" aria-label="Orchestrator ' +
+      esc(role) + ' model">' + options.join("") + "</select>"
+    );
+  }
+
+  function orchestratorRows() {
+    const fams = nonOrchestratorFamilies();
+    const rows = [];
+    const addRole = (role, title, sec) => {
+      const selId = orchState[role] || "";
+      const cliVal = role === "planner" ? orchState.cliPlanner : orchState.cliExecutor;
+      const effId = roleEffectiveId(role);
+      const selFam = selId ? splitModel(selId).family : "";
+      const steps = roleEffortSteps(role);
+      const curLvl = steps ? roleEffortNow(role) : "";
+      rows.push({
+        section: sec,
+        interactive: true,
+        act: "noop",
+        value: "",
+        name: title,
+        meta: !selId ? (cliVal ? "CLI: " + cliVal : "CLI default") : "",
+        control: roleSelectHtml(role, selFam, fams),
+        controlKind: role + "Model",
+      });
+      rows.push({
+        section: sec,
+        act: "noop",
+        value: "",
+        name: title + " effort",
+        meta: steps ? (EFFORT_LABEL[curLvl] || curLvl || "Default") : (selId ? "set by model" : (effId ? "fixed" : "CLI default")),
+        control: renderEffortSlider(role, title + " reasoning effort", steps, curLvl, "Select a multi-level model to adjust effort"),
+        controlKind: role + "Effort",
+      });
+    };
+    addRole("planner", "Planner", "Orchestrator");
+    addRole("executor", "Executor", "Orchestrator");
+    return rows;
+  }
+
   /* One row per model, the effort slider underneath — Claude Code's /model. */
   function modelRows() {
     if (!models.length) {
@@ -2552,7 +2787,8 @@
                 meta: modelsReason || "`agy models` returned nothing" }];
     }
     const cur = familyOf(currentModel);
-    const rows = modelFamilies().map((f) => {
+    const orchIds = models.filter((id) => isOrchestratorModel(id));
+    const rows = nonOrchestratorFamilies().map((f) => {
       const levels = f.levels.length > 1
         ? f.levels.map((l) => EFFORT_LABEL[l]).join(" · ")
         : f.levels.length ? EFFORT_LABEL[f.levels[0]] : "";
@@ -2564,8 +2800,24 @@
         on: !!cur && cur.family === f.family,
       };
     });
+    if (orchIds.length) {
+      const orchTarget = isOrchestratorModel(currentModel) && orchIds.includes(currentModel)
+        ? currentModel
+        : orchIds[0];
+      rows.push({
+        act: "model",
+        value: orchTarget,
+        name: "Orchestrator",
+        meta: [quotaFor(orchTarget), orchestratorSummary()].filter(Boolean)[0] || "",
+        on: isOrchestratorModel(currentModel),
+      });
+    }
     rows.push({ act: "model", value: "", name: "Default", meta: "agy's own default", on: !currentModel });
-    rows.push(effortRow(""));
+    if (orchestratorControlsActive()) {
+      rows.push(...orchestratorRows());
+    } else {
+      rows.push(effortRow(""));
+    }
     return rows;
   }
 
@@ -2621,14 +2873,17 @@
   /* Effort and sandbox as rows with their controls on them, the way a settings
      menu shows a slider next to the thing it sets. */
   function openExecution() {
-    openPicker("Execution", [
-      effortRow(),
+    const rows = orchestratorControlsActive() ? orchestratorRows() : [effortRow()];
+    rows.push(
       { act: "noop", value: "", name: "Sandbox", meta: "restrict terminal access",
+        section: orchestratorControlsActive() ? "Execution" : undefined,
         control: toggleHtml("sandbox", currentSandbox), controlKind: "sandbox" },
       { act: "noop", value: "", name: "Tool access",
         meta: "let agy read files and run commands without asking",
-        control: toggleHtml("tools", currentTools), controlKind: "tools" },
-    ], "effort");
+        section: orchestratorControlsActive() ? "Execution" : undefined,
+        control: toggleHtml("tools", currentTools), controlKind: "tools" }
+    );
+    openPicker("Execution", rows, "effort");
   }
 
   let slashRequestId = 0;
@@ -2861,6 +3116,8 @@
       vscode.postMessage({ type: "attach" });
     } else if (act === "browse") {
       vscode.postMessage({ type: "browse", path: value });
+    } else if (act === "openEffort") {
+      vscode.postMessage({ type: "listModes", open: "effort" });
     } else if (act === "slash") {
       runSlash(value);
     }

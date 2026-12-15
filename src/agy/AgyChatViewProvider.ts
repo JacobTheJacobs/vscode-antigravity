@@ -9,12 +9,25 @@ import { parseAnnotationTitle, pickTitle } from './titles';
 import { parseQuota, supportsUsage } from './quota';
 import { LEAN_EFFORT, chatEnv } from './lean';
 import {
+    ParsedModel,
+    parseModels,
+    modelIds,
+    modelLabelMap,
+    modelEncodesEffort,
+    buildOrchestratorSettingsArg,
+    OrchestratorOverrides,
+    readOrchestratorDefaults,
+    supportsOrchestratorSettings,
+    validateModelId,
+} from './models';
+import {
     createTranscriptAccumulator,
     DEFAULT_REPLAY_PAGE_SIZE,
     extractTitleFromLine,
     ParsedTranscript,
     sliceReplayPage,
 } from './transcript';
+export { ParsedModel };
 
 const IS_WIN = process.platform === 'win32';
 
@@ -35,64 +48,10 @@ function brainDir(): string {
     return path.join(home, '.gemini', 'antigravity-cli', 'brain');
 }
 
-export interface ParsedModel {
-    id: string;
-    label: string;
-}
-
-/**
- * `agy models` prints two tab-separated columns: the id agy accepts after
- * `--model`, then the name it shows humans.
- *
- *     gemini-3.6-flash-high<TAB>Gemini 3.6 Flash (High)
- *
- * The label column is newer than this extension. The old header filter dropped
- * every line containing whitespace — a tab is whitespace, so the whole list
- * vanished and the picker said "No models available". Split the columns instead:
- * the id is what we spawn with, the label is what we paint.
- */
-function parseModels(output: string): ParsedModel[] {
-    return output
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .map((line) => line.replace(/^[-*•]\s*/, ''))
-        .filter((line) => line.length > 0)
-        .filter((line) => !/^available models:?$/i.test(line))
-        .map((line) => {
-            // Tab first; two-or-more spaces is the fallback for a column layout
-            // padded with spaces. A single space never splits — it would cut a
-            // one-column line in half.
-            const split = /\t|\s{2,}/.exec(line);
-            const id = split ? line.slice(0, split.index).trim() : line;
-            const label = split ? line.slice(split.index + split[0].length).trim() : '';
-            return { id, label };
-        })
-        .filter((m) => m.id.length > 0 && !/\s/.test(m.id));
-}
-
-/** Ids alone, for the paths that only care what to pass to `--model`. */
-function modelIds(models: ParsedModel[]): string[] {
-    return models.map((m) => m.id);
-}
-
-/** Id-to-name map for the panel; ids without a name are simply absent. */
-function modelLabelMap(models: ParsedModel[]): Record<string, string> {
-    const map: Record<string, string> = {};
-    for (const m of models) {
-        if (m.label) map[m.id] = m.label;
-    }
-    return map;
-}
-
-function modelEncodesEffort(model: string): boolean {
-    const m = model.trim();
-    if (!m) return false;
-    return (
-        /\((?:low|medium|high|xhigh|max|thinking)\)$/i.test(m) ||
-        /-(?:low|medium|high|xhigh|max|thinking)$/i.test(m) ||
-        /^claude-/i.test(m) ||
-        /^gpt-/i.test(m)
-    );
+/** Where agy keeps user-level settings (read-only by this extension). */
+function agySettingsFile(): string {
+    const home = (IS_WIN ? process.env.USERPROFILE : process.env.HOME) || homedir();
+    return path.join(home, '.gemini', 'antigravity-cli', 'settings.json');
 }
 
 function validateMode(mode: string): string {
@@ -326,6 +285,9 @@ export class AgyChatViewProvider implements vscode.WebviewViewProvider {
     private availabilityService = new ModelAvailabilityService();
     /** Set once the probe finds an agy that has `agy usage`. */
     private canReadQuota = false;
+    private agyVersion = '';
+    private modelLabels: Record<string, string> = {};
+    private cliOrchestratorDefaults: OrchestratorOverrides = {};
     private quotaChild?: ChildProcess;
     private replayCache?: { id: string; file: string; mtimeMs: number; parsed: ParsedTranscript };
     private titleCache = new Map<string, string>();
@@ -357,6 +319,31 @@ export class AgyChatViewProvider implements vscode.WebviewViewProvider {
 
     private get toolsChosen(): boolean {
         return this.context.globalState.get<boolean>('antigravity.toolsChosen', false);
+    }
+
+    private get orchestratorPlanner(): string {
+        return this.context.globalState.get<string>('antigravity.orchestratorPlanner', '');
+    }
+
+    private get orchestratorExecutor(): string {
+        return this.context.globalState.get<string>('antigravity.orchestratorExecutor', '');
+    }
+
+    private get orchestratorPlannerLabel(): string {
+        return this.context.globalState.get<string>('antigravity.orchestratorPlannerLabel', '');
+    }
+
+    private get orchestratorExecutorLabel(): string {
+        return this.context.globalState.get<string>('antigravity.orchestratorExecutorLabel', '');
+    }
+
+    private async refreshCliOrchestratorDefaults(): Promise<void> {
+        try {
+            const raw = await fs.readFile(agySettingsFile(), 'utf8');
+            this.cliOrchestratorDefaults = readOrchestratorDefaults(raw);
+        } catch {
+            this.cliOrchestratorDefaults = {};
+        }
     }
 
     private isActive(run: ActiveRun): boolean {
@@ -544,6 +531,7 @@ export class AgyChatViewProvider implements vscode.WebviewViewProvider {
             const parsed = parseModels(out);
             const ids = modelIds(parsed);
             const labels = modelLabelMap(parsed);
+            this.modelLabels = labels;
             const strip = (m: string) => m.replace(/^(gemini|claude|gpt|gpt-oss)-/, '');
             const altMatch = ids.find((m) => m !== bad && (strip(m) === bad || strip(m) === strip(bad) || m.endsWith('-' + bad)));
 
@@ -614,10 +602,12 @@ export class AgyChatViewProvider implements vscode.WebviewViewProvider {
                 empty(last || '"agy models" returned nothing.');
                 return;
             }
+            const labels = modelLabelMap(parsed);
+            this.modelLabels = labels;
             this.post({
                 type: 'models',
                 models: modelIds(parsed),
-                modelLabels: modelLabelMap(parsed),
+                modelLabels: labels,
                 current: this.model,
                 availability: this.availabilityService.getAvailabilityRecord(),
                 open,
@@ -817,6 +807,13 @@ export class AgyChatViewProvider implements vscode.WebviewViewProvider {
             sandbox: this.sandbox,
             tools: this.tools,
             folders: this.extraWorkspaceDirs().length,
+            orchestrator: {
+                supported: supportsOrchestratorSettings(this.agyVersion),
+                planner: this.orchestratorPlanner,
+                executor: this.orchestratorExecutor,
+                cliPlanner: this.cliOrchestratorDefaults.planner || '',
+                cliExecutor: this.cliOrchestratorDefaults.executor || '',
+            },
             open,
         });
     }
@@ -1241,6 +1238,7 @@ export class AgyChatViewProvider implements vscode.WebviewViewProvider {
                 this.readQuota();
                 break;
             case 'listModes':
+                if (msg.open) await this.refreshCliOrchestratorDefaults();
                 this.postModes(msg.open);
                 break;
             case 'setMode':
@@ -1260,6 +1258,18 @@ export class AgyChatViewProvider implements vscode.WebviewViewProvider {
                 await this.context.globalState.update('antigravity.effort', validateEffort(String(msg.effort ?? '')));
                 this.postModes();
                 break;
+            case 'setOrchestrator': {
+                const planner = validateModelId(String(msg.planner ?? ''));
+                const executor = validateModelId(String(msg.executor ?? ''));
+                const pLabel = planner ? String(msg.plannerLabel || this.modelLabels[planner] || '').trim() : '';
+                const eLabel = executor ? String(msg.executorLabel || this.modelLabels[executor] || '').trim() : '';
+                await this.context.globalState.update('antigravity.orchestratorPlanner', planner);
+                await this.context.globalState.update('antigravity.orchestratorExecutor', executor);
+                await this.context.globalState.update('antigravity.orchestratorPlannerLabel', pLabel);
+                await this.context.globalState.update('antigravity.orchestratorExecutorLabel', eLabel);
+                this.postModes();
+                break;
+            }
             case 'listMcp':
                 await this.listMcp(reqId);
                 break;
@@ -1489,7 +1499,9 @@ export class AgyChatViewProvider implements vscode.WebviewViewProvider {
                 const version = (out.match(/\d+\.\d+\.\d+/) || [])[0] || out.trim().split('\n')[0];
                 if (code === 0 && version) {
                     finish({ type: 'status', connected: true, version, path: cli });
+                    this.agyVersion = version;
                     this.canReadQuota = supportsUsage(version);
+                    void this.refreshCliOrchestratorDefaults().then(() => this.postModes());
                     this.readQuota();
                 } else {
                     finish({
@@ -1671,6 +1683,16 @@ export class AgyChatViewProvider implements vscode.WebviewViewProvider {
         if (this.model) args.push('--model', this.model);
         if (this.mode) args.push('--mode', this.mode);
         if (this.effort && !modelEncodesEffort(this.model)) args.push('--effort', this.effort);
+        const orchSettings = buildOrchestratorSettingsArg({
+            model: this.model,
+            planner: this.orchestratorPlanner,
+            executor: this.orchestratorExecutor,
+            plannerLabel: this.orchestratorPlannerLabel,
+            executorLabel: this.orchestratorExecutorLabel,
+            labels: this.modelLabels,
+            agyVersion: this.agyVersion,
+        });
+        if (orchSettings) args.push('--settings', orchSettings);
         if (this.sandbox) args.push('--sandbox');
         if (this.tools) args.push('--dangerously-skip-permissions');
         for (const dir of this.extraWorkspaceDirs()) args.push('--add-dir', dir);
