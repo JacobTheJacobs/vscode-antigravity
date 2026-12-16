@@ -171,6 +171,62 @@ const paddedLines = [
 ];
 eq('extractFirstUserTitle scans past 64KB', extractFirstUserTitle(paddedLines), 'past 64kb');
 
+/* ---------- markdown tables ---------- */
+require(path.join(root, 'media', 'agy', 'markdown.js'));
+const renderMd = globalThis.AgyMarkdown.render;
+
+eq('basic GFM table markup',
+  renderMd('| Name | Role |\n| --- | --- |\n| Ada | Eng |'),
+  '<div class="md-table-wrap"><table class="md-table"><thead><tr><th>Name</th><th>Role</th></tr></thead><tbody><tr><td>Ada</td><td>Eng</td></tr></tbody></table></div>');
+
+eq('table alignment classes',
+  renderMd('| L | C | R | D |\n| :--- | :---: | ---: | --- |\n| 1 | 2 | 3 | 4 |'),
+  '<div class="md-table-wrap"><table class="md-table"><thead><tr><th class="md-align-left">L</th><th class="md-align-center">C</th><th class="md-align-right">R</th><th>D</th></tr></thead><tbody><tr><td class="md-align-left">1</td><td class="md-align-center">2</td><td class="md-align-right">3</td><td>4</td></tr></tbody></table></div>');
+
+eq('table without outer pipes',
+  renderMd('A | B\n---|---\n1 | 2'),
+  '<div class="md-table-wrap"><table class="md-table"><thead><tr><th>A</th><th>B</th></tr></thead><tbody><tr><td>1</td><td>2</td></tr></tbody></table></div>');
+
+const inlineTable = renderMd('| Col |\n| --- |\n| **b** *i* `c` [x](https://example.com) |');
+eq('table cell inline formatting',
+  [
+    inlineTable.includes('<strong>b</strong>'),
+    inlineTable.includes('<em>i</em>'),
+    inlineTable.includes('<code>c</code>'),
+    inlineTable.includes('href="https://example.com"'),
+  ].join(),
+  'true,true,true,true');
+
+eq('escaped and inline-code pipes do not split cells',
+  renderMd('| Expr | Esc |\n| --- | --- |\n| `a | b` and `c \\| d` | x \\| y |'),
+  '<div class="md-table-wrap"><table class="md-table"><thead><tr><th>Expr</th><th>Esc</th></tr></thead><tbody><tr><td><code>a | b</code> and <code>c | d</code></td><td>x | y</td></tr></tbody></table></div>');
+
+eq('uneven body rows pad and truncate to header width',
+  renderMd('| A | B |\n| --- | --- |\n| 1 |\n| 1 | 2 | 3 |'),
+  '<div class="md-table-wrap"><table class="md-table"><thead><tr><th>A</th><th>B</th></tr></thead><tbody><tr><td>1</td><td></td></tr><tr><td>1</td><td>2</td></tr></tbody></table></div>');
+
+eq('header-only table omits empty tbody',
+  renderMd('| A | B |\n| --- | --- |'),
+  '<div class="md-table-wrap"><table class="md-table"><thead><tr><th>A</th><th>B</th></tr></thead></table></div>');
+
+eq('streaming partial table and hr stay clean',
+  [
+    renderMd('| A | B |'),
+    renderMd('| A | B |\n| ---'),
+    renderMd('---'),
+  ].join('|'),
+  '<p>| A | B |</p>|<p>| A | B |\n| ---</p>|<hr>');
+
+const fencedTable = renderMd('```md\n| A | B |\n| --- | --- |\n| 1 | 2 |\n```');
+eq('pipes inside fenced code stay literal',
+  `${fencedTable.includes('<table')}:${fencedTable.includes('<pre><code>| A | B |')}`,
+  'false:true');
+
+const xssTable = renderMd('| <img src=x onerror=alert(1)> |\n| --- |\n| <script>alert(1)</script> |');
+eq('table XSS stays escaped',
+  `${xssTable.includes('<img')}:${xssTable.includes('<script')}:${xssTable.includes('&lt;img')}:${xssTable.includes('&lt;script')}`,
+  'false:false:true:true');
+
 /* ---------- panel suites ---------- */
 const candidates = [
   process.env.CHROME, 'google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser', 'microsoft-edge',

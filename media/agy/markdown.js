@@ -108,6 +108,112 @@
     );
   }
 
+  function hasClosingBackticks(str, from, len) {
+    for (let k = from; k < str.length; k++) {
+      if (str[k] === "`") {
+        let run = 0;
+        while (k + run < str.length && str[k + run] === "`") run++;
+        if (run === len) return true;
+        k += run - 1;
+      }
+    }
+    return false;
+  }
+
+  /** Split a GFM table row on unescaped pipes outside inline backtick spans. */
+  function splitTableRow(line) {
+    const trimmed = line.trim();
+    if (!trimmed) return null;
+
+    const cells = [];
+    let buf = "";
+    let hasPipe = false;
+    let startsWithPipe = false;
+    let endsWithPipe = false;
+    let codeFenceLen = 0;
+
+    for (let idx = 0; idx < trimmed.length; idx++) {
+      const ch = trimmed[idx];
+      if (ch === "`") {
+        let n = 0;
+        while (idx + n < trimmed.length && trimmed[idx + n] === "`") n++;
+        if (codeFenceLen === 0) {
+          if (hasClosingBackticks(trimmed, idx + n, n)) codeFenceLen = n;
+        } else if (n === codeFenceLen) {
+          codeFenceLen = 0;
+        }
+        buf += trimmed.slice(idx, idx + n);
+        idx += n - 1;
+      } else if (ch === "\\" && idx + 1 < trimmed.length && trimmed[idx + 1] === "|") {
+        buf += "|";
+        idx++;
+      } else if (ch === "|" && codeFenceLen === 0) {
+        hasPipe = true;
+        if (idx === 0) startsWithPipe = true;
+        if (idx === trimmed.length - 1) endsWithPipe = true;
+        cells.push(buf);
+        buf = "";
+      } else {
+        buf += ch;
+      }
+    }
+    cells.push(buf);
+
+    if (!hasPipe) return null;
+    if (startsWithPipe) cells.shift();
+    if (endsWithPipe) cells.pop();
+    if (!cells.length) return null;
+
+    return cells.map(function (c) { return c.trim(); });
+  }
+
+  /** Parse a GFM delimiter row into column alignments, or null if invalid. */
+  function parseTableDelimiter(line) {
+    const cells = splitTableRow(line);
+    if (!cells) return null;
+
+    const aligns = [];
+    for (let i = 0; i < cells.length; i++) {
+      const cell = cells[i];
+      if (!/^:?-+:?$/.test(cell)) return null;
+      const left = cell[0] === ":";
+      const right = cell[cell.length - 1] === ":";
+      aligns.push(left && right ? "center" : right ? "right" : left ? "left" : "");
+    }
+    return aligns;
+  }
+
+  function renderTable(headers, aligns, rows) {
+    function alignAttr(c) {
+      return aligns[c] ? ' class="md-align-' + aligns[c] + '"' : "";
+    }
+    let head = "";
+    for (let c = 0; c < headers.length; c++) {
+      head += "<th" + alignAttr(c) + ">" + inline(headers[c]) + "</th>";
+    }
+    let body = "";
+    if (rows.length) {
+      body = "<tbody>";
+      for (let r = 0; r < rows.length; r++) {
+        const row = rows[r];
+        let cellsHtml = "";
+        for (let c = 0; c < headers.length; c++) {
+          cellsHtml += "<td" + alignAttr(c) + ">" + inline(c < row.length ? row[c] : "") + "</td>";
+        }
+        body += "<tr>" + cellsHtml + "</tr>";
+      }
+      body += "</tbody>";
+    }
+    return '<div class="md-table-wrap"><table class="md-table"><thead><tr>' + head + "</tr></thead>" + body + "</table></div>";
+  }
+
+  function startsNonTableBlock(line) {
+    return /^(#{1,4})\s+/.test(line) ||
+      /^\s*(?:[-*+]|\d+[.)])\s+/.test(line) ||
+      /^\s*(?:&gt;|>)\s*/.test(line) ||
+      /^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line);
+  }
+
   /** Render block-level markdown from already-escaped, fence-free text. */
   function blocks(text) {
     const lines = text.split("\n");
@@ -125,8 +231,8 @@
       if (list) { out.push("</" + list + ">"); list = null; }
     }
 
-    for (const raw of lines) {
-      const line = raw.replace(/\s+$/, "");
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i].replace(/\s+$/, "");
       const h = /^(#{1,4})\s+(.*)$/.exec(line);
       const ul = /^\s*[-*+]\s+(.*)$/.exec(line);
       const ol = /^\s*\d+[.)]\s+(.*)$/.exec(line);
@@ -151,6 +257,26 @@
       } else if (!line.trim()) {
         flushPara(); flushList();
       } else {
+        if (i + 1 < lines.length) {
+          const headerCells = splitTableRow(line);
+          const aligns = headerCells ? parseTableDelimiter(lines[i + 1].replace(/\s+$/, "")) : null;
+          if (headerCells && aligns && headerCells.length === aligns.length) {
+            flushPara(); flushList();
+            const rows = [];
+            let j = i + 2;
+            for (; j < lines.length; j++) {
+              const rowLine = lines[j].replace(/\s+$/, "");
+              if (!rowLine.trim()) break;
+              if (!/^\s*\|/.test(rowLine) && startsNonTableBlock(rowLine)) break;
+              const rowCells = splitTableRow(rowLine);
+              if (!rowCells) break;
+              rows.push(rowCells);
+            }
+            out.push(renderTable(headerCells, aligns, rows));
+            i = j - 1;
+            continue;
+          }
+        }
         flushList();
         para.push(line);
       }
