@@ -214,6 +214,46 @@
   }, 0);
   check('a lone backtick does not crash', () => md('`').className, 'bubble');
   check('a very long single line renders', () => md('x'.repeat(20000)).textContent.length, 20000);
+  check('GFM table renders columns, rows, and alignments', () => {
+    const b = md('| Left | Center | Right |\n| :--- | :---: | ---: |\n| a | b | c |\n| d | e | f |');
+    const ths = b.querySelectorAll('table.md-table thead th');
+    const tds = b.querySelectorAll('table.md-table tbody td');
+    return ths.length + '/' + tds.length + ':' +
+      getComputedStyle(ths[0]).textAlign + ',' +
+      getComputedStyle(ths[1]).textAlign + ',' +
+      getComputedStyle(ths[2]).textAlign;
+  }, '3/6:left,center,right');
+  check('table preserves inline formatting and pipes inside code spans', () => {
+    const b = md('| Expr | Note |\n| --- | --- |\n| `a | b` | **bold** |');
+    const tds = b.querySelectorAll('table.md-table tbody td');
+    return tds.length + ':' + tds[0].querySelector('code').textContent + ':' + tds[1].querySelector('strong').textContent;
+  }, '2:a | b:bold');
+  check('XSS payloads inside table cells cannot inject', () => {
+    window.__xss = 0;
+    const b = md('| ' + XSS + ' |\n| --- |\n| ' + XSS2 + ' |');
+    return 'fired=' + window.__xss + ', imgs=' + b.querySelectorAll('img').length + ', scripts=' + b.querySelectorAll('script').length;
+  }, 'fired=0, imgs=0, scripts=0');
+  check('pipes inside a fenced code block do not render a table', () => {
+    const b = md('```md\n| A | B |\n| --- | --- |\n| 1 | 2 |\n```');
+    return b.querySelectorAll('table').length + '/' + b.querySelectorAll('pre code').length;
+  }, '0/1');
+  check('streaming partial table upgrades cleanly from paragraph to table', () => {
+    const b = md('| A | B |');
+    const step1 = b.querySelectorAll('p').length + ':' + b.querySelectorAll('table').length;
+    b.innerHTML = window.AgyMarkdown.render('| A | B |\n| --- | --- |');
+    const step2 = b.querySelectorAll('table').length + ':' + b.querySelectorAll('tbody td').length;
+    b.innerHTML = window.AgyMarkdown.render('| A | B |\n| --- | --- |\n| 1 | 2 |');
+    const step3 = b.querySelectorAll('table').length + ':' + b.querySelectorAll('tbody td').length;
+    return step1 + '->' + step2 + '->' + step3;
+  }, '1:0->1:0->1:2');
+  check('wide 8-column table scrolls in wrapper without widening log', () => {
+    const hdr = '| C1 | C2 | C3 | C4 | C5 | C6 | C7 | C8 |';
+    const sep = '| --- | --- | --- | --- | --- | --- | --- | --- |';
+    const row = '| longtoken11111111 | longtoken22222222 | longtoken33333333 | longtoken44444444 | longtoken55555555 | longtoken66666666 | longtoken77777777 | longtoken88888888 |';
+    const b = md(hdr + '\n' + sep + '\n' + row);
+    const wrap = b.querySelector('.md-table-wrap');
+    return (L().scrollWidth <= L().clientWidth) + ':' + (wrap.scrollWidth > wrap.clientWidth);
+  }, 'true:true');
 
   /* ============ 3. TOOL ROWS ============ */
   sec('tool rows');

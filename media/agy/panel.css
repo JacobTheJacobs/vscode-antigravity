@@ -975,6 +975,8 @@ body.vscode-high-contrast-light .switch { outline: 1px solid var(--vscode-contra
 .turn.assistant .bubble {
   padding: 1px 0;
   white-space: normal; /* rendered markdown, not preformatted text */
+  min-width: 0;
+  max-width: 100%;
 }
 
 /* ---------- tool rows (real, from agy's step events) ---------- */
@@ -1348,6 +1350,63 @@ body.vscode-high-contrast-light .switch { outline: 1px solid var(--vscode-contra
   font-size: 11.5px;
   line-height: 1.45;
   white-space: pre;
+}
+
+/* GFM tables: horizontal scroll wrapper prevents wide tables from stretching the sidebar. */
+.md-table-wrap {
+  margin: 8px 0;
+  max-width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--hairline);
+  border-radius: var(--ag-radius-md);
+  background: var(--vscode-textCodeBlock-background, var(--surface));
+}
+
+.md-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.md-table th,
+.md-table td {
+  padding: 5px 9px;
+  text-align: left;
+  vertical-align: top;
+  border-bottom: 1px solid var(--hairline);
+  border-right: 1px solid var(--hairline);
+  word-break: normal;
+  overflow-wrap: break-word;
+}
+
+.md-table th:last-child,
+.md-table td:last-child {
+  border-right: none;
+}
+
+.md-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.md-table thead th {
+  font-weight: 600;
+  color: var(--vscode-foreground);
+  background: var(--surface-soft);
+  border-bottom-color: var(--border);
+}
+
+.md-table tbody tr:nth-child(even) td {
+  background: color-mix(in srgb, var(--vscode-foreground) 3%, transparent);
+}
+
+.md-table .md-align-left { text-align: left; }
+.md-table .md-align-center { text-align: center; }
+.md-table .md-align-right { text-align: right; }
+
+.md-table code {
+  padding: 1px 4px;
+  font-size: 11px;
 }
 
 .turn.error .bubble {
