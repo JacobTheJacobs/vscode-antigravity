@@ -227,6 +227,41 @@ eq('table XSS stays escaped',
   `${xssTable.includes('<img')}:${xssTable.includes('<script')}:${xssTable.includes('&lt;img')}:${xssTable.includes('&lt;script')}`,
   'false:false:true:true');
 
+/* ---------- markdown lists ---------- */
+eq('ordered list keeps numbering with nested bullets',
+  renderMd('1. First\n   - sub a\n   - sub b\n2. Second\n   - sub c\n3. Third'),
+  '<ol><li>First<ul><li>sub a</li><li>sub b</li></ul></li><li>Second<ul><li>sub c</li></ul></li><li>Third</li></ol>');
+
+eq('3-level nested list closes cleanly',
+  renderMd('- Top\n  - Mid\n    1. Deep 1\n    2. Deep 2\n  - Mid 2\n- Top 2'),
+  '<ul><li>Top<ul><li>Mid<ol><li>Deep 1</li><li>Deep 2</li></ol></li><li>Mid 2</li></ul></li><li>Top 2</li></ul>');
+
+eq('loose ordered list preserves start number',
+  renderMd('1. First\n\n2. Second'),
+  '<ol><li>First</li></ol><ol start="2"><li>Second</li></ol>');
+
+const splitOrdered = renderMd('1. First\n```\ncmd\n```\n2. Second');
+eq('code-split ordered list preserves start number',
+  `${splitOrdered.includes('<ol><li>First</li></ol>')}:${splitOrdered.includes('<ol start="2"><li>Second</li></ol>')}`,
+  'true:true');
+
+eq('explicit non-1 ordered list start',
+  renderMd('4. Fourth\n5. Fifth'),
+  '<ol start="4"><li>Fourth</li><li>Fifth</li></ol>');
+
+eq('indented continuation stays inside list item',
+  renderMd('1. First\n   continued\n2. Second'),
+  '<ol><li>First continued</li><li>Second</li></ol>');
+
+eq('same-indent ul then ol switches list tag',
+  renderMd('- Bullet\n1. Num'),
+  '<ul><li>Bullet</li></ul><ol><li>Num</li></ol>');
+
+const xssNestedList = renderMd('1. Ok\n   - <img src=x onerror=alert(1)>');
+eq('nested list XSS stays escaped',
+  `${xssNestedList.includes('<img')}:${xssNestedList.includes('&lt;img')}`,
+  'false:true');
+
 /* ---------- panel suites ---------- */
 const candidates = [
   process.env.CHROME, 'google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser', 'microsoft-edge',
