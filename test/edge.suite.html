@@ -254,6 +254,43 @@
     const wrap = b.querySelector('.md-table-wrap');
     return (L().scrollWidth <= L().clientWidth) + ':' + (wrap.scrollWidth > wrap.clientWidth);
   }, 'true:true');
+  check('dark theme keeps accent inline code while fenced code uses foreground with no border', () => {
+    const b = md('use `inline` here\n\n```js\nconst x = 1;\n```');
+    const inlineCode = b.querySelector('p code');
+    const fencedCode = b.querySelector('.md-code code');
+    return getComputedStyle(inlineCode).color + '|' +
+      getComputedStyle(fencedCode).color + '|' +
+      getComputedStyle(fencedCode).borderTopStyle;
+  }, 'rgb(120, 185, 255)|rgb(204, 204, 204)|none');
+  check('light theme uses VS Code markdown tokens and keeps replayed turns opaque', () => {
+    const vars = [
+      ['--vscode-foreground', '#3b3b3b'],
+      ['--vscode-textLink-foreground', '#006ab1'],
+      ['--vscode-textPreformat-foreground', '#a31515'],
+    ];
+    document.body.classList.add('vscode-light');
+    vars.forEach(([k, v]) => document.body.style.setProperty(k, v));
+    try {
+      reset();
+      __reply({type:'replay', id:'light-test', full:true, turns:[{role:'assistant', text:'# Heading\n\nuse `inline` here\n\n```js\nconst x = 1;\n```'}]});
+      const turn = document.querySelector('.turn.replayed');
+      const role = turn.querySelector('.role');
+      const h3 = turn.querySelector('h3');
+      const inlineCode = turn.querySelector('p code');
+      const fencedCode = turn.querySelector('.md-code code');
+      return [
+        getComputedStyle(h3).color,
+        getComputedStyle(inlineCode).color,
+        getComputedStyle(fencedCode).color,
+        getComputedStyle(fencedCode).borderTopStyle,
+        getComputedStyle(turn).opacity,
+        getComputedStyle(role).opacity,
+      ].join('|');
+    } finally {
+      document.body.classList.remove('vscode-light');
+      vars.forEach(([k]) => document.body.style.removeProperty(k));
+    }
+  }, 'rgb(0, 106, 177)|rgb(163, 21, 21)|rgb(59, 59, 59)|none|1|0.65');
 
   /* ============ 3. TOOL ROWS ============ */
   sec('tool rows');

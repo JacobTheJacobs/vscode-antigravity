@@ -52,6 +52,43 @@
   --ctl-fill: color-mix(in srgb, var(--vscode-foreground) 12%, transparent);
 }
 
+/* Light themes: --ag-accent-2 (#78b9ff) is dark-mode pastel blue (~1.9:1 on light
+   sidebars) and 62% opacity on replayed turns drops light body text below WCAG AA.
+   Map accents and inline markdown surfaces to VS Code's built-in theme tokens. */
+body.vscode-light,
+body.vscode-high-contrast-light {
+  --ag-accent-2: var(--vscode-textLink-foreground, rgb(0, 82, 204));
+}
+
+body.vscode-light .turn.replayed,
+body.vscode-high-contrast-light .turn.replayed {
+  opacity: 1;
+}
+
+body.vscode-light .turn.replayed > .role,
+body.vscode-high-contrast-light .turn.replayed > .role {
+  opacity: 0.65;
+}
+
+body.vscode-light .bubble :not(pre) > code,
+body.vscode-high-contrast-light .bubble :not(pre) > code {
+  color: var(--vscode-textPreformat-foreground, var(--ag-accent-2));
+  background: var(--vscode-textPreformat-background, color-mix(in srgb, var(--vscode-foreground) 7%, transparent));
+  border-color: color-mix(in srgb, var(--vscode-foreground) 12%, transparent);
+}
+
+body.vscode-light .bubble blockquote,
+body.vscode-high-contrast-light .bubble blockquote {
+  background: var(--vscode-textBlockQuote-background, color-mix(in srgb, var(--vscode-foreground) 6%, transparent));
+  border-left-color: var(--vscode-textBlockQuote-border, var(--ag-accent));
+}
+
+body.vscode-light .md-file-link,
+body.vscode-high-contrast-light .md-file-link {
+  background: color-mix(in srgb, var(--ag-accent) 9%, transparent);
+  border-color: color-mix(in srgb, var(--ag-accent) 30%, transparent);
+}
+
 * { box-sizing: border-box; }
 
 html, body {
@@ -1347,6 +1384,9 @@ body.vscode-high-contrast-light .switch { outline: 1px solid var(--vscode-contra
 .md-code code {
   padding: 0;
   background: none;
+  border: none;
+  border-radius: 0;
+  color: var(--vscode-foreground);
   font-size: 11.5px;
   line-height: 1.45;
   white-space: pre;
