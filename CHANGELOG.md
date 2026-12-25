@@ -1,5 +1,17 @@
 # Changelog
 
+## 4.3.0
+
+- **A new look.** Your prompt sits in a box with the time above it, tool calls
+  are bordered cards, and a finished thought collapses to "Thought for Ns".
+- **The conversation title is in the header.** Click it to rename.
+- **Search your history.** The history list drops from the header with a
+  search box, short times ("5m", "1d") and rename in place.
+- **Diagrams and math.** A `mermaid` code block is drawn as a diagram, with
+  its source one click away, and `$...$` / `$$...$$` are typeset. Both load
+  only when an answer needs them.
+- **Icons in the `/` menu.**
+
 ## 4.2.1
 
 - **See your quota.** A gauge next to the `/` button shows how much is left,

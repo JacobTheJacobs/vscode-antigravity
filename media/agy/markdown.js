@@ -326,6 +326,48 @@
     return out.join("");
   }
 
+  /*
+   * Math, the way Claude Code renders it: $$...$$ and \[...\] as display,
+   * $...$ and \(...\) inline. A dollar only opens math when a non-space
+   * follows it and only closes when a non-space precedes it and no digit
+   * follows, so "$5 and $10" stays prose. The TeX is kept (already escaped)
+   * in a data attribute; the panel typesets it with KaTeX when it loads.
+   */
+  const MATH_MARK = "\u0001";
+  function stashMath(text, store) {
+    const put = (tex, display) => {
+      store.push('<span class="md-math' + (display ? " md-math-display" : "") + '" data-tex="' + tex +
+        '"' + (display ? ' data-display="1"' : "") + ">" + tex + "</span>");
+      return MATH_MARK + (store.length - 1) + MATH_MARK;
+    };
+    // Code spans are literal: set them aside so "`$x$`" stays code.
+    const code = [];
+    const guarded = text.replace(/(`+)[^`\n]*?\1/g, (m) => "\u0002" + (code.push(m) - 1) + "\u0002");
+    return guarded
+      .replace(/\$\$([\s\S]+?)\$\$/g, (m, tex) => put(tex.trim(), true))
+      .replace(/\\\[([\s\S]+?)\\\]/g, (m, tex) => put(tex.trim(), true))
+      .replace(/\\\(([\s\S]+?)\\\)/g, (m, tex) => put(tex.trim(), false))
+      .replace(/(^|[^\\$\w])\$(?=\S)([^$\n]*?\S)\$(?!\d)/g, (m, pre, tex) => pre + put(tex, false))
+      .replace(/\u0002(\d+)\u0002/g, (m, i) => code[+i]);
+  }
+  function unstashMath(html, store) {
+    return html.replace(new RegExp(MATH_MARK + "(\\d+)" + MATH_MARK, "g"), (m, i) => store[+i] || "");
+  }
+
+  /* A closed ```mermaid fence becomes a diagram slot, with its source kept
+     as an ordinary code block (shown on demand, and the fallback when the
+     diagram does not parse). An unclosed fence is still streaming: it stays
+     a plain code block until the closing fence arrives. */
+  function mermaidBlock(body) {
+    return (
+      '<div class="md-mermaid" data-state="pending">' +
+      '<div class="md-mermaid-head"><span class="md-lang">mermaid</span>' +
+      '<button class="md-mermaid-toggle" type="button" data-mermaid-toggle>Show source</button></div>' +
+      '<div class="md-mermaid-out" aria-label="Diagram"></div>' +
+      '<div class="md-mermaid-src">' + codeBlock("mermaid", body) + "</div></div>"
+    );
+  }
+
   /** markdown -> safe HTML. */
   function render(src) {
     const escaped = esc(src == null ? "" : src);
@@ -333,13 +375,19 @@
     let html = "";
     for (let i = 0; i < parts.length; i++) {
       if (i % 2 === 0) {
-        html += blocks(parts[i]);
+        const math = [];
+        html += unstashMath(blocks(stashMath(parts[i], math)), math);
       } else {
         // Inside a fence: first line may name the language.
         const nl = parts[i].indexOf("\n");
         const lang = nl === -1 ? parts[i].trim() : parts[i].slice(0, nl).trim();
-        const body = nl === -1 ? "" : parts[i].slice(nl + 1);
-        html += codeBlock(/^[\w+-]{1,20}$/.test(lang) ? lang : "", body.replace(/\n$/, ""));
+        const body = nl === -1 ? "" : parts[i].slice(nl + 1).replace(/\n$/, "");
+        const closed = i < parts.length - 1;
+        if (closed && lang.toLowerCase() === "mermaid" && body.trim()) {
+          html += mermaidBlock(body);
+        } else {
+          html += codeBlock(/^[\w+-]{1,20}$/.test(lang) ? lang : "", body);
+        }
       }
     }
     return html;
