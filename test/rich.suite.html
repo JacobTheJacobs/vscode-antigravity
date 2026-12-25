@@ -1,0 +1,106 @@
+<!doctype html>
+<meta charset="utf-8">
+<link rel="stylesheet" href="ag.css">
+<style>
+  :root{--vscode-foreground:#cccccc;--vscode-descriptionForeground:#9d9d9d;
+    --vscode-editor-background:#1f1f1f;--vscode-sideBar-background:#181818;
+    --vscode-editorWidget-background:#202020;--vscode-editorWidget-border:#454545;
+    --vscode-input-background:#313131;--vscode-editor-font-family:Consolas,monospace;
+    --vscode-textLink-foreground:#4daafc;color-scheme:dark;}
+  html,body{margin:0;background:#181818;font:13px "Segoe UI",sans-serif;color:#ccc;}
+  #root{width:440px;height:620px;display:flex;flex-direction:column;}
+</style>
+<div id="root">
+<div class="statusbar"><span class="grow"></span>
+  <button id="historyBtn" class="chipbtn icon" type="button"></button>
+  <button id="newBtn" class="chipbtn icon" type="button"></button>
+</div>
+<div id="pickerTop" class="picker picker-top" hidden></div>
+<div id="log" class="log"></div>
+<div id="picker" class="picker" hidden></div>
+<form id="composer" class="composer"><div class="inputwrap">
+  <div id="queue" class="queue" hidden></div>
+  <div id="contextShelf" class="context-shelf" hidden></div>
+  <textarea id="input" rows="1" placeholder="Ask Antigravity…"></textarea>
+  <button id="micBtn" class="micbtn" type="button" hidden></button>
+  <div class="tools">
+    <button id="plusBtn" class="toolbtn" type="button">+</button>
+    <button id="slashBtn" class="toolbtn" type="button">/</button>
+    <button id="quotaBtn" class="quotabtn" type="button" hidden><svg viewBox="0 0 16 16" class="ring"><circle cx="8" cy="8" r="6"/><circle id="quotaRing" class="left" cx="8" cy="8" r="6" pathLength="100" transform="rotate(-90 8 8)"/></svg><span id="quotaText"></span></button>
+    <span class="grow"></span>
+    <span id="usage" class="usage" hidden></span>
+    <span id="modelBtn" class="modelchip">agy</span>
+    <span id="effortBtn" class="modelchip effortchip"><span id="effortText">Default</span></span>
+    <span id="modeBtn" class="modelchip modechip"><span id="modeText">Auto</span></span>
+    <button id="send" class="sendbtn" type="submit">&uarr;</button>
+  </div>
+</div></form>
+</div>
+<script>
+  window.__sent = [];
+  window.acquireVsCodeApi = function(){return {postMessage:function(m){window.__sent.push(m);},getState:function(){return null;},setState:function(){}};};
+  window.__reply = function(m){window.dispatchEvent(new MessageEvent('message',{data:m}));};
+  // Stand-ins for the vendored libraries: same entry points, no drawing.
+  window.__mmdCalls = 0;
+  window.mermaid = { initialize: function(c){ window.__mmdConfig = c; }, render: function(id, src){ window.__mmdCalls++;
+    return /BAD/.test(src) ? Promise.reject(new Error('Parse error')) : Promise.resolve({svg: '<svg class="stub-svg" data-src="' + src.length + '"></svg>'}); } };
+  window.katex = { render: function(tex, el, o){ window.__katexOpts = o; el.innerHTML = '<span class="katex">' + (o.displayMode ? 'D:' : 'I:') + tex.replace(/</g,'&lt;') + '</span>'; } };
+</script>
+<script src="markdown.js"></script>
+<script src="panel.js"></script>
+<script>
+  const log = [];
+  let pass = 0, fail = 0;
+  function check(label, fn, want) {
+    let got;
+    try { got = String(fn()); } catch (e) { got = 'THREW ' + e.message; }
+    const ok = got === String(want);
+    ok ? pass++ : fail++;
+    log.push((ok ? 'PASS  ' : 'FAIL  ') + label + ': ' + got + (ok ? '' : '   [want ' + want + ']'));
+  }
+  const answer = (text) => { __reply({type:'replay', id:'r' + Math.random(), turns:[{role:'user', text:'q'}, {role:'assistant', text}], full:true, origin:'panel'});
+    const b = document.querySelectorAll('.turn.assistant .bubble'); return b[b.length - 1]; };
+
+  const good = answer('Flow:\n```mermaid\ngraph TD; A-->B\n```\nand $e^{i\\pi}$ plus\n$$\\int_0^1 x\\,dx$$\nprice $5 and $10, code `$x$`');
+  const bad = answer('```mermaid\ngraph BAD;;\n```');
+  const open = answer('```mermaid\ngraph TD; A-->');
+
+  setTimeout(() => {
+    check('a closed mermaid fence becomes a diagram', () => [good.querySelector('.md-mermaid').dataset.state, !!good.querySelector('.md-mermaid-out svg.stub-svg')].join(), 'done,true');
+    check('mermaid runs strict, theme-matched, no auto start', () => [window.__mmdConfig.securityLevel, window.__mmdConfig.startOnLoad, window.__mmdConfig.theme, window.__mmdConfig.themeVariables.darkMode].join(), 'strict,false,base,true');
+    check('the source is hidden until asked for', () => getComputedStyle(good.querySelector('.md-mermaid-src')).display, 'none');
+    check('Show source reveals it and relabels the button', () => {
+      const t = good.querySelector('[data-mermaid-toggle]'); t.click();
+      return getComputedStyle(good.querySelector('.md-mermaid-src')).display + ' ' + t.textContent;
+    }, 'block Hide source');
+    check('a diagram Mermaid rejects falls back to the code block', () => {
+      const m = bad.querySelector('.md-mermaid');
+      return [m.dataset.state, getComputedStyle(m.querySelector('.md-mermaid-src')).display, getComputedStyle(m.querySelector('.md-mermaid-out')).display, bad.querySelector('.md-mermaid-src code').textContent].join('|');
+    }, 'failed|block|none|graph BAD;;');
+    check('an unclosed fence is not drawn while it streams', () => [!!open.querySelector('.md-mermaid'), !!open.querySelector('.md-code')].join(), 'false,true');
+    check('the same diagram is drawn once, then reused', () => {
+      const before = window.__mmdCalls;
+      answer('```mermaid\ngraph TD; A-->B\n```');
+      const b = document.querySelectorAll('.turn.assistant .bubble');
+      return (window.__mmdCalls - before) + ' ' + b[b.length - 1].querySelector('.md-mermaid').dataset.state;
+    }, '0 done');
+    check('inline and display math are typeset, prose dollars and code are not', () => {
+      const m = [...good.querySelectorAll('.md-math')].map((e) => e.textContent).join(' | ');
+      return m + ' || ' + good.querySelector('p code').textContent;
+    }, 'I:e^{i\\pi} | D:\\int_0^1 x\\,dx || $x$');
+    check('KaTeX never throws on bad TeX', () => window.__katexOpts.throwOnError, 'false');
+    check('a table keeps its own scroll wrapper', () => {
+      const t = answer('| a | b |\n|---|---:|\n| 1 | 22 |');
+      const w = t.querySelector('.md-table-wrap');
+      return getComputedStyle(w).overflowX + ' ' + getComputedStyle(t.querySelector('td.md-align-right')).textAlign + ' ' + getComputedStyle(t.querySelector('table')).fontVariantNumeric;
+    }, 'auto right tabular-nums');
+    check('a chart fence stays a code block', () => {
+      const t = answer('```chart\n{"type":"bar"}\n```\n```vega-lite\n{}\n```');
+      return t.querySelectorAll('.md-code').length + ' ' + t.querySelectorAll('.md-mermaid').length;
+    }, '2 0');
+    const out = document.createElement('pre');
+    out.id = 'result';
+    out.textContent = log.join('\n') + '\n\n' + pass + ' passed, ' + fail + ' failed';
+    document.body.appendChild(out);
+  }, 300);
+</script>

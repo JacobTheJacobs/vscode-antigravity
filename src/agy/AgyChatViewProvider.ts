@@ -385,7 +385,7 @@ export class AgyChatViewProvider implements vscode.WebviewViewProvider {
         this.started = false;
         this.compactSummary = '';
         this.replayCache = undefined;
-        this.post({ type: 'resumed', id });
+        this.post({ type: 'resumed', id, title: id ? await this.sessionTitle(id) : '' });
     }
 
     public async newSession(): Promise<void> {
@@ -768,7 +768,7 @@ export class AgyChatViewProvider implements vscode.WebviewViewProvider {
         }
     }
 
-    private async listSessions(requestId?: string, offset = 0, limit = 50): Promise<void> {
+    private async listSessions(requestId?: string, offset = 0, limit = 50, query = ''): Promise<void> {
         const files = await this.conversationFilesAsync();
         const found: { id: string; mtime: number }[] = [];
         for (const f of files) {
@@ -783,11 +783,29 @@ export class AgyChatViewProvider implements vscode.WebviewViewProvider {
         found.sort((a, b) => b.mtime - a.mtime);
         const safeOffset = Math.max(0, Math.floor(offset));
         const safeLimit = Math.max(1, Math.min(100, Math.floor(limit)));
+        const titled = async (e: { id: string; mtime: number }) => (
+            { ...e, title: await this.sessionTitle(e.id) || 'Untitled conversation' }
+        );
+        const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+        if (words.length) {
+            // A search has to name every conversation before it can match any.
+            const all = await Promise.all(found.map(titled));
+            const hits = all.filter((e) => words.every((w) => e.title.toLowerCase().includes(w)));
+            const slice = hits.slice(safeOffset, safeOffset + safeLimit);
+            this.post({
+                type: 'sessions',
+                sessions: slice,
+                current: this.conversationId,
+                offset: safeOffset,
+                total: hits.length,
+                hasMore: safeOffset + slice.length < hits.length,
+                requestId,
+            });
+            return;
+        }
         // Titles only for the slice shown: each one can mean reading a transcript.
         const page = found.slice(safeOffset, safeOffset + safeLimit);
-        const sessions = await Promise.all(page.map(async (e) => (
-            { ...e, title: await this.sessionTitle(e.id) || 'Untitled conversation' }
-        )));
+        const sessions = await Promise.all(page.map(titled));
         this.post({
             type: 'sessions',
             sessions,
@@ -1293,8 +1311,17 @@ export class AgyChatViewProvider implements vscode.WebviewViewProvider {
                 });
                 break;
             case 'listSessions':
-                await this.listSessions(reqId, Number(msg.offset) || 0);
+                await this.listSessions(reqId, Number(msg.offset) || 0, 50, String(msg.query || ''));
                 break;
+            case 'renameSession': {
+                const id = String(msg.id || '');
+                const title = String(msg.title || '').replace(/\s+/g, ' ').trim();
+                if (/^[\w-]+$/.test(id) && title) {
+                    await this.repository.setTitle(id, title, true);
+                    if (id === this.conversationId) this.post({ type: 'title', id, title: title.slice(0, 60) });
+                }
+                break;
+            }
             case 'loadMoreHistory': {
                 const id = validateSessionId(String(msg.id || ''));
                 const before = Number(msg.beforeIndex);
@@ -1891,6 +1918,7 @@ export class AgyChatViewProvider implements vscode.WebviewViewProvider {
         });
         if (!title || !title.trim()) return;
         await this.repository.setTitle(this.conversationId, title, true);
+        this.post({ type: 'title', id: this.conversationId, title: title.trim().slice(0, 60) });
         this.post({ type: 'note', text: 'Renamed to "' + title.trim().slice(0, 60) + '"' });
     }
 
@@ -2087,16 +2115,20 @@ export class AgyChatViewProvider implements vscode.WebviewViewProvider {
         const css = webview.asWebviewUri(vscode.Uri.joinPath(media, 'panel.css'));
         const js = webview.asWebviewUri(vscode.Uri.joinPath(media, 'panel.js'));
         const mdjs = webview.asWebviewUri(vscode.Uri.joinPath(media, 'markdown.js'));
+        // Mermaid and KaTeX, loaded by the panel only when an answer needs them.
+        const vendor = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'media', 'vendor')).toString() + '/';
         const n = this.nonce();
         const csp =
             `default-src 'none'; img-src ${webview.cspSource} data: file: vscode-resource:; ` +
-            `style-src ${webview.cspSource} 'unsafe-inline'; script-src 'nonce-${n}';`;
+            `style-src ${webview.cspSource} 'unsafe-inline'; font-src ${webview.cspSource}; script-src 'nonce-${n}';`;
         return `<!DOCTYPE html><html lang="en"><head>
 <meta charset="UTF-8">
 <meta http-equiv="Content-Security-Policy" content="${csp}">
 <link rel="stylesheet" href="${css}">
-</head><body>
+</head><body data-vendor="${vendor}">
 <div class="statusbar">
+  <button id="titleBtn" class="title-text" type="button" hidden><span class="title-inner"></span>
+    <svg viewBox="0 0 16 16" class="title-edit" aria-hidden="true"><path d="M10.6 3.2l2.2 2.2-7.1 7.1-2.8.6.6-2.8z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg></button>
   <span class="grow"></span>
   <button id="historyBtn" class="chipbtn icon" type="button" title="Past conversations" aria-label="Past conversations">
     <svg viewBox="0 0 16 16" class="ico" aria-hidden="true"><path d="M8 3.5a4.5 4.5 0 1 0 4.35 5.6" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/><path d="M8 5.2V8l2 1.2" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/><path d="M12.5 3.2v2.6h-2.6" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg></button>

@@ -5,6 +5,18 @@
 
 (function () {
   const vscode = acquireVsCodeApi();
+  /* Diagrams and math load on first use from media/vendor, under this page's
+     nonce: nothing from the network, nothing loaded for answers without them. */
+  const PAGE_NONCE = (document.currentScript && document.currentScript.nonce) || "";
+  const VENDOR = (document.body && document.body.dataset.vendor) || "";
+  const mermaidCache = new Map();
+  // History list state lives up here: closePicker() can run before the list code below.
+  let sessionTimer = 0;
+  let sessionSeq = 0;        // id of the newest history request
+  let sessionsLive = false;  // false once the list is dismissed: late replies stay closed
+  let katexLoad = null;
+  let mermaidLoad = null;
+  let mermaidSeq = 0;
   const log = document.getElementById("log");
   const form = document.getElementById("composer");
   const input = document.getElementById("input");
@@ -133,6 +145,7 @@
   }
 
   showEmpty();
+
 
   function showEmpty() {
     let extra = "";
@@ -350,13 +363,146 @@
     if (turn) turn.appendChild(footer);
   }
 
+  function loadVendorScript(rel) {
+    return new Promise((resolve, reject) => {
+      if (!VENDOR) { reject(new Error("no vendor path")); return; }
+      const el = document.createElement("script");
+      if (PAGE_NONCE) el.nonce = PAGE_NONCE;
+      el.src = VENDOR + rel;
+      el.onload = () => resolve();
+      el.onerror = () => reject(new Error("could not load " + rel));
+      document.head.appendChild(el);
+    });
+  }
+
+  function ensureKatex() {
+    if (!katexLoad) {
+      katexLoad = new Promise((resolve) => {
+        if (VENDOR) {
+          const css = document.createElement("link");
+          css.rel = "stylesheet";
+          css.href = VENDOR + "katex/katex.min.css";
+          document.head.appendChild(css);
+        }
+        resolve();
+      }).then(() => (window.katex ? null : loadVendorScript("katex/katex.min.js"))).then(() => window.katex);
+    }
+    return katexLoad;
+  }
+
+  function themeColor(name, fallback) {
+    const v = getComputedStyle(document.body).getPropertyValue(name).trim();
+    return v || fallback;
+  }
+
+  function ensureMermaid() {
+    if (!mermaidLoad) {
+      mermaidLoad = (window.mermaid ? Promise.resolve() : loadVendorScript("mermaid/mermaid.min.js")).then(() => {
+        const m = window.mermaid;
+        const light = document.body.classList.contains("vscode-light") ||
+          document.body.classList.contains("vscode-high-contrast-light");
+        const fg = themeColor("--vscode-foreground", light ? "#1f1f1f" : "#cccccc");
+        const node = themeColor("--vscode-editorWidget-background", light ? "#f3f3f3" : "#252526");
+        const line = themeColor("--vscode-descriptionForeground", light ? "#6a6a6a" : "#9d9d9d");
+        const border = themeColor("--vscode-widget-border", light ? "#d4d4d4" : "#3c3c3c");
+        const font = themeColor("--vscode-font-family", "sans-serif");
+        const accent = themeColor("--vscode-focusBorder", light ? "#3b6fd4" : "#7aa2f7");
+        m.initialize({
+          startOnLoad: false,
+          securityLevel: "strict",
+          suppressErrorRendering: true,
+          theme: "base",
+          fontFamily: font,
+          themeVariables: {
+            darkMode: !light, background: "transparent", fontFamily: font, fontSize: "13px",
+            primaryColor: node, primaryTextColor: fg, primaryBorderColor: accent,
+            mainBkg: node, nodeBorder: accent, lineColor: line, textColor: fg, titleColor: fg,
+            secondaryColor: node, tertiaryColor: node, clusterBkg: node, clusterBorder: border,
+            edgeLabelBackground: node, actorBkg: node, actorBorder: accent, noteBkgColor: node, noteBorderColor: border,
+          },
+          flowchart: { useMaxWidth: true },
+          sequence: { useMaxWidth: true, wrap: true },
+        });
+        return m;
+      });
+    }
+    return mermaidLoad;
+  }
+
+  function showDiagram(block, svg) {
+    if (block.dataset.state === "done") return;
+    const out = block.querySelector(".md-mermaid-out");
+    if (svg && out) {
+      out.innerHTML = svg;
+      block.dataset.state = "done";
+    } else {
+      // Not a diagram Mermaid can draw: the source stays as a code block.
+      block.dataset.state = "failed";
+    }
+  }
+
+  /* Typeset math and draw closed mermaid fences inside one rendered answer. */
+  function enhanceRich(root) {
+    if (!root || !root.querySelectorAll) return;
+    const maths = [...root.querySelectorAll(".md-math:not([data-done])")];
+    if (maths.length) {
+      ensureKatex().then((K) => {
+        for (const el of maths) {
+          if (el.dataset.done) continue;
+          try {
+            K.render(el.dataset.tex || "", el, {
+              displayMode: el.dataset.display === "1", throwOnError: false, output: "htmlAndMathml", strict: "ignore",
+            });
+            el.dataset.done = "1";
+          } catch (_) {
+            el.dataset.done = "error";
+          }
+        }
+      }).catch(() => { /* stays as TeX text */ });
+    }
+    for (const block of root.querySelectorAll('.md-mermaid[data-state="pending"]')) {
+      const codeEl = block.querySelector(".md-mermaid-src code");
+      const src = codeEl ? codeEl.textContent : "";
+      if (mermaidCache.has(src)) { showDiagram(block, mermaidCache.get(src)); continue; }
+      block.dataset.state = "loading";
+      ensureMermaid()
+        .then((m) => m.render("agy-mmd-" + (++mermaidSeq), src))
+        .then((res) => (res && res.svg) || null, () => null)
+        .then((svg) => {
+          mermaidCache.set(src, svg);
+          showDiagram(block, svg);
+          // The live bubble may have re-rendered while this drew: fill its copy too.
+          for (const other of document.querySelectorAll('.md-mermaid[data-state="pending"], .md-mermaid[data-state="loading"]')) {
+            const c = other.querySelector(".md-mermaid-src code");
+            if (c && c.textContent === src) showDiagram(other, svg);
+          }
+        });
+    }
+  }
+
+  function renderMarkdownInto(el, text) {
+    el.innerHTML = window.AgyMarkdown.render(text);
+    enhanceRich(el);
+  }
+
+  document.addEventListener("click", (e) => {
+    const t = e.target.closest && e.target.closest("[data-mermaid-toggle]");
+    if (!t) return;
+    const block = t.closest(".md-mermaid");
+    if (!block) return;
+    const on = block.classList.toggle("show-src");
+    t.textContent = on ? "Hide source" : "Show source";
+  });
+
   function addTurn(role, text) {
     clearEmpty();
     const turn = document.createElement("div");
     turn.className = "turn " + role;
     const label = document.createElement("div");
     label.className = "role";
-    label.textContent = role === "user" ? "You" : role === "error" ? "Error" : "Antigravity";
+    label.textContent = role === "user"
+      ? new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })
+      : role === "error" ? "Error" : "Antigravity";
     const bubble = document.createElement("div");
     bubble.className = "bubble";
 
@@ -364,6 +510,9 @@
     turn.appendChild(bubble);
     log.appendChild(turn);
 
+    if (role === "user" && text != null && document.getElementById("titleBtn") && document.getElementById("titleBtn").hidden) {
+      setTitle(String(text).split("\n")[0].slice(0, 80));
+    }
     if (text != null) {
       turn.dataset.raw = String(text);
       if (role === "user") {
@@ -377,11 +526,24 @@
     return bubble;
   }
 
+  /* When thinking ends, leave a quiet "Thought for Ns" row in the thread, the
+     way Claude Code does, instead of erasing that time. Under a second is
+     noise, so that is simply removed. */
+  function retireThinking(turn) {
+    if (!turn) return;
+    const s = Math.round((Date.now() - Number(turn.dataset.started || Date.now())) / 1000);
+    if (s < 1 || !turn.isConnected) { turn.remove(); return; }
+    delete turn.dataset.thinking;
+    turn.className = "turn thought";
+    turn.innerHTML = '<div class="role">Antigravity</div><div class="thought-row">Thought for ' + s + "s</div>";
+  }
+
   function thinking() {
     clearEmpty();
     const turn = document.createElement("div");
     turn.className = "turn assistant";
     turn.dataset.thinking = "1";
+    turn.dataset.started = String(Date.now());
     turn.innerHTML =
       '<div class="role">Antigravity</div>' +
       '<div class="thinking"><span class="thinking-phrase">Thinking</span><span class="dots"><span></span><span></span><span></span></span>' +
@@ -1087,6 +1249,7 @@
   // does. Without it the only way out was clicking the chip again.
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;
+    sessionsLive = false;  // a history list still on its way stays closed
     const open = (picker && !picker.hidden) || (pickerTop && !pickerTop.hidden);
     if (open) {
       closePicker();
@@ -1147,7 +1310,7 @@
         clearEmpty();
         const n = document.createElement("div");
         n.className = "tools-notice note";
-        if (msg.markdown) n.innerHTML = window.AgyMarkdown.render(msg.text || "");
+        if (msg.markdown) renderMarkdownInto(n, msg.text || "");
         else n.textContent = msg.text || "";
         log.appendChild(n);
         scrollToLatest();
@@ -1188,7 +1351,7 @@
             turn.className = "turn user replayed";
             const label = document.createElement("div");
             label.className = "role";
-            label.textContent = "You";
+            label.textContent = "";
             const bubble = document.createElement("div");
             bubble.className = "bubble";
             turn.dataset.raw = text;
@@ -1204,7 +1367,7 @@
             label.textContent = "Antigravity";
             const bubble = document.createElement("div");
             bubble.className = "bubble";
-            bubble.innerHTML = window.AgyMarkdown.render(text);
+            renderMarkdownInto(bubble, text);
             turn.dataset.raw = text;
             turn.append(label, bubble);
             addCopyAction(bubble, text);
@@ -1428,27 +1591,14 @@
         } else {
           loadedSessions = incoming.slice();
         }
-        const prevScroll = pickerTop && !pickerTop.hidden ? pickerTop.scrollTop : 0;
-        const rows = loadedSessions.map((s) => ({
-          act: "session", value: s.id,
-          // The prompt it opened with, which is what anyone scanning this list
-          // is actually looking for. Twenty rows of "Today 5:42 PM / started in
-          // terminal" told you nothing about which one to reopen.
-          name: s.title || "Untitled conversation",
-          meta: when(s.mtime),
-          on: s.id === msg.current,
-        }));
-        if (msg.hasMore) {
-          const remaining = typeof msg.total === "number" ? Math.max(0, msg.total - loadedSessions.length) : 0;
-          rows.push({
-            act: "moreSessions",
-            value: String(loadedSessions.length),
-            name: "Show older conversations…",
-            meta: remaining ? remaining + " more" : "",
-          });
-        }
-        openPicker("Past conversations", rows, "past");
-        if (msg.offset > 0 && pickerTop) pickerTop.scrollTop = prevScroll;
+        sessionMeta = { current: msg.current || "", hasMore: !!msg.hasMore, total: msg.total };
+        // agy keeps no folder per conversation and its store is never written
+        // to, so the folder tabs and Delete show only if a host offers them.
+        sessionCaps = { scope: msg.scope != null, remove: !!msg.canDelete };
+        // Replies to our own asks carry its id: skip an older one, or one
+        // that lands after the list was closed.
+        if (msg.requestId != null && (Number(msg.requestId) !== sessionSeq || !sessionsLive)) break;
+        paintSessions();
         break;
       }
       case "slashCatalog":
@@ -1468,6 +1618,17 @@
         // An answer to a menu that has since closed must not reopen it.
         if (msg.requestId != null && (picker.hidden || picker.dataset.kind !== "slash")) break;
         openPicker("Commands", renderSlashRows(msg.commands || []), "slash");
+        break;
+      case "prefill":
+        if (msg.text) {
+          input.value = (input.value.trim() ? input.value.replace(/\s+$/, "") + "\n\n" : "") + String(msg.text);
+          autosize();
+          input.focus();
+          input.setSelectionRange(input.value.length, input.value.length);
+        }
+        break;
+      case "title":
+        setTitle(msg.title || "");
         break;
       case "addCodeContext":
         if (msg.item) {
@@ -1495,6 +1656,7 @@
         autosize();
         break;
       case "resumed":
+        setTitle(msg.title || "");
         replayId = msg.id || "";
         replayStartIndex = 0;
         queued = [];
@@ -1517,7 +1679,7 @@
           const isToolActive = String(msg.state || "").toLowerCase() === "active";
           if (isToolActive) {
             // Not stopElapsed(): that also cleared the tool timer toolRow just started.
-            if (thinkingTurn) { stopThinkingTimers(); thinkingTurn.remove(); thinkingTurn = null; }
+            if (thinkingTurn) { stopThinkingTimers(); retireThinking(thinkingTurn); thinkingTurn = null; }
           } else {
             if (busy && !live && !thinkingTurn) {
               thinkingTurn = thinking();
@@ -1546,9 +1708,9 @@
         // Only used when the run produced no text_delta at all, so a normal
         // turn is never rendered twice.
         if (!liveRaw && msg.text) {
-          if (thinkingTurn) { stopElapsed(); thinkingTurn.remove(); thinkingTurn = null; }
+          if (thinkingTurn) { stopElapsed(); retireThinking(thinkingTurn); thinkingTurn = null; }
           const b = addTurn("assistant", "");
-          b.innerHTML = window.AgyMarkdown.render(msg.text);
+          renderMarkdownInto(b, msg.text);
           b.parentElement.dataset.raw = msg.text;
           addCopyAction(b, msg.text);
         }
@@ -1564,7 +1726,7 @@
         if (!live) {
           stopElapsed();
           if (thinkingTurn) {
-            thinkingTurn.remove();
+            retireThinking(thinkingTurn);
             thinkingTurn = null;
           }
           live = addTurn("assistant", "");
@@ -1577,7 +1739,7 @@
         if (!renderTimer) {
           renderTimer = setTimeout(() => {
             renderTimer = null;
-            if (live) { live.innerHTML = window.AgyMarkdown.render(liveRaw); scrollToLatest(); }
+            if (live) { renderMarkdownInto(live, liveRaw); scrollToLatest(); }
           }, 90);
         }
         scrollToLatest();
@@ -1608,7 +1770,7 @@
       case "done":
         if (renderTimer) { clearTimeout(renderTimer); renderTimer = null; }
         if (live && liveRaw) {
-          live.innerHTML = window.AgyMarkdown.render(liveRaw);
+          renderMarkdownInto(live, liveRaw);
           live.parentElement.dataset.raw = liveRaw;
           addCopyAction(live, liveRaw);
           if (currentMode === "plan" && !msg.stopped) {
@@ -1647,6 +1809,11 @@
     "/copy": '<svg viewBox="0 0 16 16" class="pickico" aria-hidden="true"><rect x="5" y="5" width="8" height="8" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M11 3H4a1.5 1.5 0 0 0-1.5 1.5v7" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>',
   };
 
+  const SLASH_ICON_KEY = {
+    "/model": "model", "/effort": "effort", "/permissions": "shield", "/compact": "compact", "/clear": "clear",
+    "/resume": "resume", "/name": "name", "/init": "init", "/rules": "rules", "/review": "review", "/status": "status",
+    "/usage": "usage", "/export": "export", "/copy": "copy", "/skills": "skills", "/mcp": "mcp", "/settings": "settings", "/help": "help",
+  };
   const DEFAULT_SLASH_COMMANDS = [
     { name: "/model", description: "Set the active model", target: "native" },
     { name: "/effort", description: "Reasoning effort", target: "native" },
@@ -1691,6 +1858,7 @@
     { name: "/tasks", description: "View background tasks", target: "session" },
     { name: "/title", description: "Toggle custom terminal window title", target: "session" }
   ];
+
   /* Commands that take text after the name, like Claude Code's /compact. */
   const ARG_COMMANDS = new Set(["/compact", "/review"]);
   let cachedCommands = [];
@@ -1701,7 +1869,7 @@
         act: "slash",
         value: c.name,
         name: c.name,
-        icon: SLASH_ICONS[c.name] || '<svg viewBox="0 0 16 16" class="pickico" aria-hidden="true"><path d="M5 12l6-8M4 5h2M10 11h2" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>',
+        icon: iconFor(SLASH_ICON_KEY[c.name]) || SLASH_ICONS[c.name] || '<svg viewBox="0 0 16 16" class="pickico" aria-hidden="true"><path d="M5 12l6-8M4 5h2M10 11h2" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>',
         meta: c.description,
         tui: c.target === "session",
       };
@@ -1741,6 +1909,8 @@
      In the bubble phase a row click would close the menu and then be
      re-examined against a picker that had already been emptied. */
   document.addEventListener("click", (e) => {
+    // Clicking away before the history list arrives cancels it too.
+    if (!(e.target.closest && e.target.closest("#historyBtn, .picker"))) sessionsLive = false;
     const closed = (picker || {}).hidden !== false && (pickerTop || {}).hidden !== false;
     if (closed) return;
     // Inside a menu: it handles its own clicks.
@@ -1838,6 +2008,9 @@
 
   function closePicker() {
     if (modelsAwaited && picker && !picker.hidden) modelsDismissed = true;
+    // A history reply that lands after the list was dismissed must not reopen it.
+    clearTimeout(sessionTimer);
+    sessionsLive = false;
     for (const el of [picker, pickerTop]) {
       if (el) { el.hidden = true; el.innerHTML = ""; }
     }
@@ -1872,6 +2045,224 @@
     next.innerHTML = html;
     morph(el, next);
   }
+
+
+  /* ---------- past conversations (Claude Code's session list) ----------
+     A search box, This folder / All, then one 28px row per conversation:
+     name, the folder it ran in when that is not this one, and the time.
+     Rename and Delete appear on hover, where the time was. */
+  let sessionQuery = "";
+  let sessionScope = "folder";
+  let sessionMeta = { current: "", hasMore: false, total: 0 };
+  let sessionCaps = { scope: false, remove: false };
+  const ICON_SEARCH = '<svg viewBox="0 0 16 16" class="sess-search-ico" aria-hidden="true"><circle cx="7" cy="7" r="4.2" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M10.2 10.2 13.5 13.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>';
+  const ICON_PENCIL = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M10.6 3.2l2.2 2.2-7.1 7.1-2.8.6.6-2.8z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>';
+  const ICON_TRASH = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 4.5h9M6.5 4.5V3h3v1.5M5 4.5l.6 8.5h4.8l.6-8.5" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+
+  /* "now", "5m", "6h", "1d", "3w", "2mo", "1y": Claude's short relative times. */
+  function rel(ms) {
+    const s = Math.round((Date.now() - Number(ms || 0)) / 1000);
+    if (!isFinite(s) || s < 45) return "now";
+    const m = Math.round(s / 60);
+    if (m < 60) return m + "m";
+    const h = Math.round(m / 60);
+    if (h < 24) return h + "h";
+    const d = Math.round(h / 24);
+    if (d < 7) return d + "d";
+    if (d < 30) return Math.round(d / 7) + "w";
+    if (d < 365) return Math.max(1, Math.round(d / 30)) + "mo";
+    return Math.round(d / 365) + "y";
+  }
+
+  const ICON_LOCAL = '<svg viewBox="0 0 16 16" class="sess-tab-ico" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="12" height="8" rx="1"/><path d="M6 13.5h4M8 11v2.5"/></g></svg>';
+  const ICON_ALL = '<svg viewBox="0 0 16 16" class="sess-tab-ico" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 5.5h4l1.2 1.5h5.8v6h-11z"/><path d="M4.5 3.5h3.2l1 1.2"/></g></svg>';
+
+  function requestSessions(offset) {
+    sessionsLive = true;
+    // A fresh list is numbered so a stale reply can be dropped; "Show older"
+    // pages keep the plain request the pagination has always sent.
+    const m = { type: "listSessions" };
+    if (offset) m.offset = offset;
+    else m.requestId = String(++sessionSeq);
+    if (sessionQuery) m.query = sessionQuery;
+    if (sessionScope === "all") m.scope = "all";
+    vscode.postMessage(m);
+  }
+
+  function highlight(text, query) {
+    const words = String(query || "").toLowerCase().split(/\s+/).filter(Boolean);
+    let html = esc(text);
+    if (!words.length) return html;
+    for (const w of words) {
+      const re = new RegExp("(" + esc(w).replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + ")", "gi");
+      html = html.replace(/(<[^>]*>)|([^<]+)/g, (m, tag, txt) => tag ? tag : txt.replace(re, '<mark class="sess-hl">$1</mark>'));
+    }
+    return html;
+  }
+
+  function sessionRowsHtml() {
+    if (!loadedSessions.length) {
+      return '<div class="sess-empty">' + (sessionQuery
+        ? "No conversations match \u201c" + esc(sessionQuery) + "\u201d."
+        : "Nothing to show yet.") + "</div>";
+    }
+    let html = "";
+    for (const s of loadedSessions) {
+      const name = s.title || "Untitled conversation";
+      html +=
+        '<button type="button" class="pick sess' + (s.id === sessionMeta.current ? " on" : "") +
+        '" data-act="session" data-value="' + esc(s.id) + '" title="' + esc(name + (s.folder ? " \u2014 " + s.folder : "") + " \u00b7 " + when(s.mtime)) + '">' +
+        '<span class="name">' + highlight(name, sessionQuery) + "</span>" +
+        '<span class="sess-right"><span class="meta">' + esc(rel(s.mtime)) + "</span>" +
+        '<span class="sess-actions">' +
+        '<span class="sess-act" role="button" tabindex="-1" data-sact="rename" data-id="' + esc(s.id) + '" title="Rename" aria-label="Rename">' + ICON_PENCIL + "</span>" +
+        (sessionCaps.remove ? '<span class="sess-act" role="button" tabindex="-1" data-sact="delete" data-id="' + esc(s.id) + '" title="Delete" aria-label="Delete">' + ICON_TRASH + "</span>" : "") +
+        "</span></span></button>";
+    }
+    if (sessionMeta.hasMore) {
+      const remaining = typeof sessionMeta.total === "number" ? Math.max(0, sessionMeta.total - loadedSessions.length) : 0;
+      html += '<button type="button" class="pick sess-more" data-act="moreSessions" data-value="' + loadedSessions.length + '">' +
+        '<span class="name">Show older conversations\u2026</span><span class="meta">' + (remaining ? remaining + " more" : "") + "</span></button>";
+    }
+    return html;
+  }
+
+  function paintSessions() {
+    const target = anchorFor("past");
+    if (!target) return;
+    const list = target.dataset.kind === "past" && !target.hidden ? target.querySelector(".sess-list") : null;
+    if (list) {
+      const top = list.scrollTop;
+      list.innerHTML = sessionRowsHtml();
+      list.scrollTop = top;
+      return;
+    }
+    closePicker();
+    target.dataset.kind = "past";
+    target.innerHTML =
+      '<div class="sess-head">' +
+      '<div class="sess-scope" role="tablist"' + (sessionCaps.scope ? "" : " hidden") + '>' +
+      '<button type="button" role="tab" class="sess-tab' + (sessionScope === "folder" ? " on" : "") + '" data-scope="folder">' + ICON_LOCAL + "This folder</button>" +
+      '<button type="button" role="tab" class="sess-tab' + (sessionScope === "all" ? " on" : "") + '" data-scope="all">' + ICON_ALL + "All</button>" +
+      "</div>" +
+      '<label class="sess-search">' + ICON_SEARCH +
+      '<input type="text" class="sess-query" placeholder="Search sessions\u2026" spellcheck="false" autocomplete="off" aria-label="Search sessions" value="' + esc(sessionQuery) + '"></label>' +
+      "</div>" +
+      '<div class="sess-list" role="listbox" aria-label="Past conversations">' + sessionRowsHtml() + "</div>";
+    target.hidden = false;
+    // Hang it under the history button, right edges lined up, like Claude's.
+    const hb = document.getElementById("historyBtn");
+    const bar = target.parentElement;
+    if (hb && bar && bar.classList.contains("statusbar")) {
+      const r = bar.getBoundingClientRect().right - hb.getBoundingClientRect().right;
+      target.style.right = Math.max(6, Math.round(r)) + "px";
+    }
+    const q = target.querySelector(".sess-query");
+    q.addEventListener("input", () => {
+      clearTimeout(sessionTimer);
+      sessionTimer = setTimeout(() => { sessionQuery = q.value.trim(); requestSessions(0); }, 150);
+    });
+    q.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        const first = target.querySelector(".pick.sess");
+        if (first) first.click();
+      } else if (e.key === "ArrowDown") {
+        e.preventDefault();
+        const first = target.querySelector(".pick");
+        if (first) first.focus();
+      }
+    });
+  }
+
+  function startRename(row, id) {
+    const nameEl = row.querySelector(".name");
+    if (!nameEl || row.querySelector(".sess-rename")) return;
+    const old = nameEl.textContent;
+    const box = document.createElement("input");
+    box.className = "sess-rename";
+    box.value = old;
+    box.setAttribute("aria-label", "Conversation name");
+    nameEl.replaceWith(box);
+    row.classList.add("editing");
+    box.focus();
+    box.select();
+    let done = false;
+    const finish = (save) => {
+      if (done) return;
+      done = true;
+      const t = box.value.replace(/\s+/g, " ").trim();
+      const span = document.createElement("span");
+      span.className = "name";
+      span.textContent = save && t ? t : old;
+      box.replaceWith(span);
+      row.classList.remove("editing");
+      if (save && t && t !== old) {
+        const s = loadedSessions.find((x) => x.id === id);
+        if (s) s.title = t;
+        vscode.postMessage({ type: "renameSession", id, title: t });
+      }
+    };
+    box.addEventListener("keydown", (e) => {
+      e.stopPropagation();
+      if (e.key === "Enter") { e.preventDefault(); finish(true); }
+      else if (e.key === "Escape") { e.preventDefault(); finish(false); }
+    });
+    box.addEventListener("blur", () => finish(true));
+  }
+
+  /* Runs before the generic row handler: actions, tabs and the rename box
+     must not also resume the conversation they sit on. */
+  function onSessionChrome(e) {
+    const target = e.currentTarget;
+    if (target.dataset.kind !== "past") return;
+    if (e.target.closest(".sess-rename, .sess-search")) { e.stopPropagation(); return; }
+    const tab = e.target.closest(".sess-tab");
+    if (tab) {
+      e.stopPropagation();
+      if (tab.dataset.scope !== sessionScope) {
+        sessionScope = tab.dataset.scope === "all" ? "all" : "folder";
+        target.querySelectorAll(".sess-tab").forEach((t) => t.classList.toggle("on", t === tab));
+        requestSessions(0);
+      }
+      return;
+    }
+    const act = e.target.closest(".sess-act");
+    if (!act) return;
+    e.stopPropagation();
+    e.preventDefault();
+    const id = act.dataset.id;
+    if (act.dataset.sact === "rename") {
+      startRename(act.closest(".pick"), id);
+    } else if (act.dataset.sact === "delete") {
+      const m = { type: "deleteSession", id };
+      if (sessionQuery) m.query = sessionQuery;
+      if (sessionScope === "all") m.scope = "all";
+      vscode.postMessage(m);
+    }
+  }
+
+  if (pickerTop) pickerTop.addEventListener("contextmenu", (e) => {
+    const row = e.target.closest && e.target.closest(".pick.sess");
+    if (!row) return;
+    e.preventDefault();
+    pickerTop.querySelectorAll(".pick.sess.show-actions").forEach((r) => r.classList.remove("show-actions"));
+    row.classList.add("show-actions");
+    row.focus();
+  });
+
+  /* ---------- header title ---------- */
+  const titleBtn = document.getElementById("titleBtn");
+  function setTitle(t) {
+    if (!titleBtn) return;
+    const text = String(t || "").replace(/\s+/g, " ").trim();
+    titleBtn.querySelector(".title-inner").textContent = text;
+    titleBtn.hidden = !text;
+    titleBtn.title = text ? text + " \u2014 click to rename" : "";
+  }
+  if (titleBtn) titleBtn.addEventListener("click", () => vscode.postMessage({ type: "renameConversation" }));
+  const termBtn = document.getElementById("termBtn");
+  if (termBtn) termBtn.addEventListener("click", () => vscode.postMessage({ type: "openInTerminal" }));
 
   function openPicker(title, rows, kind, hint) {
     const k = kind || title.toLowerCase().split(" ")[0];
@@ -2722,10 +3113,38 @@
     return "";
   }
 
+  /* Row icons: our own 16px line drawings in the codicon style. */
+  const MENU_ICONS = {
+    "model": '<svg viewBox="0 0 16 16" class="pickico" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2l5 3v6l-5 3-5-3V5l5-3z"/><path d="M3 5l5 3 5-3M8 8v6"/></g></svg>',
+    "effort": '<svg viewBox="0 0 16 16" class="pickico" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 11a5.5 5.5 0 0 1 11 0"/><path d="M8 11l2.6-3.2"/></g></svg>',
+    "shield": '<svg viewBox="0 0 16 16" class="pickico" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 1.8l5 2v4c0 3-2.2 5.3-5 6.4-2.8-1.1-5-3.4-5-6.4v-4z"/></g></svg>',
+    "lock": '<svg viewBox="0 0 16 16" class="pickico" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="7" width="9" height="6.5" rx="1.2"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/></g></svg>',
+    "tools": '<svg viewBox="0 0 16 16" class="pickico" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 2.5a3 3 0 0 0-2.8 4L2.8 11a1.4 1.4 0 0 0 2 2l4.5-4.4a3 3 0 0 0 4-2.8l-1.8 1.8-2-.3-.3-2z"/></g></svg>',
+    "clip": '<svg viewBox="0 0 16 16" class="pickico" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"><path d="M11.5 7.5l-4.6 4.6a2.6 2.6 0 0 1-3.7-3.7l5-5a1.7 1.7 0 0 1 2.5 2.4l-5 5a.8.8 0 0 1-1.2-1.1L9 5.2"/></g></svg>',
+    "mention": '<svg viewBox="0 0 16 16" class="pickico" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="2.4"/><path d="M10.4 8v.9a1.6 1.6 0 0 0 3.2 0V8a5.6 5.6 0 1 0-2.2 4.4"/></g></svg>',
+    "clear": '<svg viewBox="0 0 16 16" class="pickico" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4h10M6 4V2.5h4V4M5 4v9.5h6V4"/></g></svg>',
+    "compact": '<svg viewBox="0 0 16 16" class="pickico" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3h10M3 13h10M8 5v6M5.8 6.8L8 5l2.2 1.8M5.8 9.2L8 11l2.2-1.8"/></g></svg>',
+    "resume": '<svg viewBox="0 0 16 16" class="pickico" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8a5 5 0 1 0 1.5-3.5M3 4.5V8h3.5"/></g></svg>',
+    "name": '<svg viewBox="0 0 16 16" class="pickico" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.6 3.2l2.2 2.2-7.1 7.1-2.8.6.6-2.8z"/></g></svg>',
+    "status": '<svg viewBox="0 0 16 16" class="pickico" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="5.8"/><path d="M8 7.2v3.6M8 5.2v.1"/></g></svg>',
+    "usage": '<svg viewBox="0 0 16 16" class="pickico" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 13.5h11M4.5 11V8M8 11V4.5M11.5 11V6.5"/></g></svg>',
+    "export": '<svg viewBox="0 0 16 16" class="pickico" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.5v7.5M5 7l3 3 3-3M3 12.5h10"/></g></svg>',
+    "copy": '<svg viewBox="0 0 16 16" class="pickico" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="5" width="8" height="8" rx="1.5"/><path d="M11 3H4a1.5 1.5 0 0 0-1.5 1.5v7"/></g></svg>',
+    "review": '<svg viewBox="0 0 16 16" class="pickico" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 8s2.2-4.5 6-4.5S14 8 14 8s-2.2 4.5-6 4.5S2 8 2 8z"/><circle cx="8" cy="8" r="1.8"/></g></svg>',
+    "rules": '<svg viewBox="0 0 16 16" class="pickico" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 2.5h6l2.5 2.5v8.5H4z"/><path d="M6 7h4.5M6 9.5h4.5"/></g></svg>',
+    "init": '<svg viewBox="0 0 16 16" class="pickico" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.5l1.3 3.2 3.2 1.3-3.2 1.3L8 11.5 6.7 8.3 3.5 7l3.2-1.3z"/><path d="M12.5 11v3M11 12.5h3"/></g></svg>',
+    "skills": '<svg viewBox="0 0 16 16" class="pickico" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="2.5" width="4.5" height="4.5" rx="1"/><rect x="9" y="2.5" width="4.5" height="4.5" rx="1"/><rect x="2.5" y="9" width="4.5" height="4.5" rx="1"/><rect x="9" y="9" width="4.5" height="4.5" rx="1"/></g></svg>',
+    "mcp": '<svg viewBox="0 0 16 16" class="pickico" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2.5v3M10 2.5v3M4.5 5.5h7v2.5a3.5 3.5 0 0 1-7 0zM8 11.5v2"/></g></svg>',
+    "settings": '<svg viewBox="0 0 16 16" class="pickico" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="2"/><path d="M8 1.8v1.7M8 12.5v1.7M1.8 8h1.7M12.5 8h1.7M3.6 3.6l1.2 1.2M11.2 11.2l1.2 1.2M3.6 12.4l1.2-1.2M11.2 4.8l1.2-1.2"/></g></svg>',
+    "agents": '<svg viewBox="0 0 16 16" class="pickico" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="5.4" r="2.4"/><path d="M3.2 13.2c.5-2.6 2.4-4 4.8-4s4.3 1.4 4.8 4"/></g></svg>',
+    "help": '<svg viewBox="0 0 16 16" class="pickico" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="5.8"/><path d="M6.5 6.4a1.6 1.6 0 1 1 2.4 1.4c-.6.4-.9.7-.9 1.4M8 11v.1"/></g></svg>',
+  };
+  const iconFor = (k) => MENU_ICONS[k] || "";
+
   function effortRow(section) {
     return {
       section: section,
-      act: "noop", value: "", name: "Effort",
+      act: "noop", value: "", name: "Effort", icon: iconFor("effort"),
       meta: effortSteps() ? effortText() || "Default" : "set by model",
       control: effortSliderHtml(), controlKind: "effort",
     };
@@ -2827,7 +3246,8 @@
   });
   if (historyBtn) historyBtn.addEventListener("click", () => {
     if (pickerTop && !pickerTop.hidden) return closePicker();
-    vscode.postMessage({ type: "listSessions" });
+    sessionQuery = "";
+    requestSessions(0);
   });
   /* Render one directory as a picker. Folders descend, files insert @rel —
      the same reference form agy already accepts from @-mentions. */
@@ -2932,28 +3352,28 @@
   function actionRows() {
     const S_CTX = "Context", S_MODEL = "Model", S_CUSTOM = "Customize", S_CMD = "Slash commands";
     const rows = [
-      { section: S_CTX, act: "upload", value: "", name: "Attach file…" },
-      { section: S_CTX, act: "browse", value: "", name: "Mention file from this project…" },
-      { section: S_CTX, act: "slash", value: "/clear", name: "Clear conversation" },
-      { section: S_CTX, act: "slash", value: "/compact", name: "Compact conversation" },
-      { section: S_CTX, act: "slash", value: "/resume", name: "Resume conversation…" },
-      { section: S_CTX, act: "slash", value: "/rename", name: "Rename conversation…" },
-      { section: S_CTX, act: "slash", value: "/usage", name: "Usage and quota…", meta: quotaShort() },
-      { section: S_CTX, act: "slash", value: "/export", name: "Export conversation" },
-      { section: S_CTX, act: "slash", value: "/copy", name: "Copy last response" },
-      { section: S_MODEL, act: "slash", value: "/model", name: "Switch model…", meta: shortModel(currentModel) },
+      { section: S_CTX, act: "upload", value: "", name: "Attach file…", icon: iconFor("clip") },
+      { section: S_CTX, act: "browse", value: "", name: "Mention file from this project…", icon: iconFor("mention") },
+      { section: S_CTX, act: "slash", value: "/clear", name: "Clear conversation", icon: iconFor("clear") },
+      { section: S_CTX, act: "slash", value: "/compact", name: "Compact conversation", icon: iconFor("compact") },
+      { section: S_CTX, act: "slash", value: "/resume", name: "Resume conversation…", icon: iconFor("resume") },
+      { section: S_CTX, act: "slash", value: "/rename", name: "Rename conversation…", icon: iconFor("name") },
+      { section: S_CTX, act: "slash", value: "/usage", name: "Usage and quota…", icon: iconFor("usage"), meta: quotaShort() },
+      { section: S_CTX, act: "slash", value: "/export", name: "Export conversation", icon: iconFor("export") },
+      { section: S_CTX, act: "slash", value: "/copy", name: "Copy last response", icon: iconFor("copy") },
+      { section: S_MODEL, act: "slash", value: "/model", name: "Switch model…", icon: iconFor("model"), meta: shortModel(currentModel) },
       effortRow(S_MODEL),
-      { section: S_MODEL, act: "slash", value: "/mode", name: "Agent mode…", meta: MODE_LABEL[currentMode] || "Auto" },
-      { section: S_MODEL, act: "noop", value: "", name: "Sandbox", meta: "restrict terminal access",
+      { section: S_MODEL, act: "slash", value: "/mode", name: "Agent mode…", icon: iconFor("shield"), meta: MODE_LABEL[currentMode] || "Auto" },
+      { section: S_MODEL, act: "noop", value: "", name: "Sandbox", icon: iconFor("lock"), meta: "restrict terminal access",
         control: toggleHtml("sandbox", currentSandbox), controlKind: "sandbox" },
-      { section: S_MODEL, act: "noop", value: "", name: "Tool access", meta: "run tools without asking",
+      { section: S_MODEL, act: "noop", value: "", name: "Tool access", icon: iconFor("tools"), meta: "run tools without asking",
         control: toggleHtml("tools", currentTools), controlKind: "tools" },
-      { section: S_CUSTOM, act: "slash", value: "/memory", name: "Memory", meta: "AGENTS.md" },
-      { section: S_CUSTOM, act: "slash", value: "/mcp", name: "MCP servers…" },
-      { section: S_CUSTOM, act: "slash", value: "/skills", name: "Skills…" },
-      { section: S_CUSTOM, act: "slash", value: "/agents", name: "Agents…" },
-      { section: S_CUSTOM, act: "slash", value: "/permissions", name: "Permissions…" },
-      { section: S_CUSTOM, act: "slash", value: "/config", name: "Settings…" },
+      { section: S_CUSTOM, act: "slash", value: "/memory", name: "Memory", icon: iconFor("rules"), meta: "AGENTS.md" },
+      { section: S_CUSTOM, act: "slash", value: "/mcp", name: "MCP servers…", icon: iconFor("mcp") },
+      { section: S_CUSTOM, act: "slash", value: "/skills", name: "Skills…", icon: iconFor("skills") },
+      { section: S_CUSTOM, act: "slash", value: "/agents", name: "Agents…", icon: iconFor("agents") },
+      { section: S_CUSTOM, act: "slash", value: "/permissions", name: "Permissions…", icon: iconFor("shield") },
+      { section: S_CUSTOM, act: "slash", value: "/config", name: "Settings…", icon: iconFor("settings") },
     ];
     const cmds = (cachedCommands.length ? cachedCommands : DEFAULT_SLASH_COMMANDS)
       .filter((c) => c.name !== "/effort" && c.name !== "/sandbox");
@@ -2965,7 +3385,7 @@
     const q = String(query || "").trim().toLowerCase();
     if (!q) return rows;
     return rows.filter((r) =>
-      (r.name + " " + (r.meta || "") + " " + (r.value || "")).toLowerCase().includes(q));
+      (r.name + " " + (r.meta || "") + " " + (r.value || "") + " " + (r.keys || "")).toLowerCase().includes(q));
   }
 
   function openActionMenu() {
@@ -3084,7 +3504,7 @@
       btn.disabled = true;
       const nameEl = btn.querySelector(".name");
       if (nameEl) nameEl.textContent = "Loading…";
-      vscode.postMessage({ type: "listSessions", offset: parseInt(value, 10) || 0 });
+      requestSessions(parseInt(value, 10) || 0);
       return;
     }
     closePicker();
@@ -3122,8 +3542,24 @@
       runSlash(value);
     }
   };
+  if (pickerTop) pickerTop.addEventListener("click", onSessionChrome, true);
   if (picker) picker.addEventListener("click", onPick);
   if (pickerTop) pickerTop.addEventListener("click", onPick);
+  /* Menus float over the transcript, anchored to the bar that opened them,
+     the way Claude Code's do: the composer's menus open upward from it, the
+     history list drops from the header. */
+  {
+    const composerEl = document.getElementById("composer");
+    const barEl = document.querySelector(".statusbar");
+    if (picker && composerEl) composerEl.insertBefore(picker, composerEl.firstChild);
+    if (pickerTop && barEl) barEl.appendChild(pickerTop);
+    // Inside the form, Enter in a menu's text box must not send the prompt.
+    for (const el of [picker, pickerTop]) {
+      if (el) el.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && e.target && e.target.tagName === "INPUT") e.preventDefault();
+      });
+    }
+  }
 
   /* Native commands do the thing; TUI-only ones are inserted as text, because
      firing them into print mode would look like they ran when they did not. */
@@ -3162,6 +3598,19 @@
     return out.length ? "# Antigravity conversation\n\n" + out.join("\n\n") + "\n" : "";
   }
 
+  /* /status: what the next turn will run with, then the last turn's usage. */
+  function statusNote() {
+    const parts = [
+      "Model " + (shortModel(currentModel) || "default"),
+      "Effort " + (effortText() || "default"),
+      "Mode " + (MODE_LABEL[currentMode] || "Auto"),
+      "Sandbox " + (currentSandbox ? "on" : "off"),
+      "Tool access " + (currentTools ? "on" : "off"),
+    ];
+    const u = usageNote();
+    return parts.join(" \u00b7 ") + (u ? "\n" + u : "");
+  }
+
   function usageNote() {
     if (!lastUsage) return "No token usage yet. It appears after the first turn.";
     const u = lastUsage;
@@ -3195,6 +3644,7 @@
       case "/export":
         vscode.postMessage({ type: "exportConversation", markdown: transcriptMarkdown() });
         return;
+      case "/name":
       case "/rename":
         vscode.postMessage({ type: "renameConversation" });
         return;
@@ -3205,11 +3655,15 @@
       case "/permissions":
         vscode.postMessage({ type: "openPermissions" });
         return;
+      case "/rules":
       case "/memory":
         vscode.postMessage({ type: "openMemory" });
         return;
       case "/changelog":
         vscode.postMessage({ type: "changelog" });
+        return;
+      case "/status":
+        noteLine(statusNote());
         return;
       case "/context":
       case "/cost":

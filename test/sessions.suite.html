@@ -1,0 +1,232 @@
+<!doctype html>
+<meta charset="utf-8">
+<link rel="stylesheet" href="ag.css">
+<style>
+  :root{--vscode-foreground:#cccccc;--vscode-descriptionForeground:#9d9d9d;
+    --vscode-editor-background:#1f1f1f;--vscode-sideBar-background:#181818;
+    --vscode-editorWidget-background:#202020;--vscode-editorWidget-border:#454545;
+    --vscode-input-background:#313131;--vscode-editor-font-family:Consolas,monospace;
+    --vscode-textLink-foreground:#4daafc;color-scheme:dark;}
+  html,body{margin:0;background:#181818;font:13px "Segoe UI",sans-serif;color:#ccc;}
+  #root{width:440px;height:620px;display:flex;flex-direction:column;}
+</style>
+<div id="root">
+<div class="statusbar"><button id="titleBtn" class="title-text" type="button" hidden><span class="title-inner"></span></button><span class="grow"></span>
+  <button id="historyBtn" class="chipbtn icon" type="button"></button>
+  <button id="newBtn" class="chipbtn icon" type="button"></button>
+</div>
+<div id="pickerTop" class="picker picker-top" hidden></div>
+<div id="log" class="log"></div>
+<div id="picker" class="picker" hidden></div>
+<form id="composer" class="composer"><div class="inputwrap">
+  <div id="queue" class="queue" hidden></div>
+  <div id="contextShelf" class="context-shelf" hidden></div>
+  <textarea id="input" rows="1" placeholder="Ask Antigravity…"></textarea>
+  <button id="micBtn" class="micbtn" type="button" hidden></button>
+  <div class="tools">
+    <button id="plusBtn" class="toolbtn" type="button">+</button>
+    <button id="slashBtn" class="toolbtn" type="button">/</button>
+    <button id="quotaBtn" class="quotabtn" type="button" hidden><svg viewBox="0 0 16 16" class="ring"><circle cx="8" cy="8" r="6"/><circle id="quotaRing" class="left" cx="8" cy="8" r="6" pathLength="100" transform="rotate(-90 8 8)"/></svg><span id="quotaText"></span></button>
+    <span class="grow"></span>
+    <span id="usage" class="usage" hidden></span>
+    <span id="modelBtn" class="modelchip">agy</span>
+    <span id="effortBtn" class="modelchip effortchip"><span id="effortText">Default</span></span>
+    <span id="modeBtn" class="modelchip modechip"><span id="modeText">Auto</span></span>
+    <button id="send" class="sendbtn" type="submit">&uarr;</button>
+  </div>
+</div></form>
+</div>
+<script>
+  window.__sent = [];
+  window.acquireVsCodeApi = function(){return {postMessage:function(m){window.__sent.push(m);},
+    getState:function(){return null;},setState:function(){}};};
+  window.__reply = function(m){window.dispatchEvent(new MessageEvent('message',{data:m}));};
+</script>
+<script src="markdown.js"></script>
+<script src="panel.js"></script>
+<script>
+  const log = [];
+  let pass = 0, fail = 0;
+  function check(label, fn, want) {
+    let got;
+    try { got = String(fn()); } catch (e) { got = 'THREW ' + e.message; }
+    // String(want): got is already stringified, so a numeric expectation
+    // compared strictly could never match and every one read as a failure.
+    const ok = want === undefined ? !/^(THREW|MISSING|NONE|0 )/.test(got) : got === String(want);
+    ok ? pass++ : fail++;
+    log.push((ok ? 'PASS  ' : 'FAIL  ') + label + ': ' + got + (ok || want === undefined ? '' : '   [want ' + want + ']'));
+  }
+  const P  = () => document.getElementById('picker');
+  const PT = () => document.getElementById('pickerTop');
+  const sent = () => JSON.stringify(window.__sent, (k, v) => k === 'requestId' ? undefined : v);
+  const reset = () => { window.__sent.length = 0; document.body.click(); document.getElementById('log').click(); };
+  const S = (n) => { const a = []; for (let i = 0; i < n; i++) a.push({id: '0000000' + i + '-0000-0000-0000-000000000000', mtime: Date.now() - i * 60000, title: 'Conversation ' + i}); return a; };
+
+  check('history is a list with a search box; no folder tabs without host support', () => {
+    reset(); __reply({type:'sessions', sessions:S(3), current:''});
+    return [!!PT().querySelector('.sess-query'), getComputedStyle(PT().querySelector('.sess-scope')).display, PT().querySelectorAll('.pick.sess').length].join();
+  }, 'true,none,3');
+
+  check('history drops from the header, menus open from the composer', () => {
+    return [PT().parentElement.className, P().parentElement.id].join();
+  }, 'statusbar,composer');
+
+  check('a reply to a search keeps the box and its text', () => {
+    reset(); __reply({type:'sessions', sessions:S(2), current:''});
+    const q = PT().querySelector('.sess-query');
+    q.value = 'auth bug';
+    __reply({type:'sessions', sessions:S(1), current:'', query:'auth bug'});
+    return [PT().querySelector('.sess-query') === q, q.value].join();
+  }, 'true,auth bug');
+
+  check('rows are title + short relative time, folder only in the tooltip', () => {
+    __reply({type:'sessions', sessions:[
+      {id:'a1111111-0000-0000-0000-000000000000', mtime:Date.now(), title:'x', folder:'other-repo'},
+      {id:'a2222222-0000-0000-0000-000000000000', mtime:Date.now() - 5*60e3, title:'y'},
+      {id:'a3333333-0000-0000-0000-000000000000', mtime:Date.now() - 6*3600e3, title:'z'},
+      {id:'a4444444-0000-0000-0000-000000000000', mtime:Date.now() - 26*3600e3, title:'w'}], current:''});
+    const rows = [...PT().querySelectorAll('.pick.sess')];
+    return [rows.map((r) => r.querySelector('.meta').textContent).join(','), !!PT().querySelector('.sess-origin'), /other-repo/.test(rows[0].title)].join(' ');
+  }, 'now,5m,6h,1d false true');
+
+  check('toggle sits above the search box', () => {
+    const head = PT().querySelector('.sess-head');
+    return [head.children[0].className, head.children[1].className, PT().querySelector('.sess-query').placeholder].join('|');
+  }, 'sess-scope|sess-search|Search sessions\u2026');
+
+  check('right-click shows a row\'s actions', () => {
+    const row = PT().querySelector('.pick.sess');
+    row.dispatchEvent(new MouseEvent('contextmenu', {bubbles:true, cancelable:true}));
+    return row.classList.contains('show-actions');
+  }, 'true');
+
+  check('"/" menu keeps Antigravity\'s own rows and order, each with an icon', () => {
+    reset();
+    document.getElementById('slashBtn').click();
+    const secs = [...P().querySelectorAll('.picker-sec')].map((x) => x.textContent);
+    const rows = [...P().querySelectorAll('.picker-rows .pick')];
+    const own = ['/clear','/compact','/resume','/rename','/usage','/export','/copy','/model','/mode','/memory','/mcp','/skills','/agents','/permissions','/config'];
+    const menu = rows.filter((r) => own.includes(r.dataset.value) && r.querySelector('svg.pickico'));
+    return secs.slice(0, 3).join(',') + ' ' + new Set(menu.map((r) => r.dataset.value)).size;
+  }, 'Context,Model,Customize 15');
+
+  check('no Delete: agy\'s own store is never written to', () => {
+    reset(); __reply({type:'sessions', sessions:S(2), current:''});
+    return [PT().querySelectorAll('.sess-act[data-sact="delete"]').length, PT().querySelectorAll('.sess-act[data-sact="rename"]').length].join();
+  }, '0,2');
+
+  check('Rename edits in place; Enter saves without resuming', () => {
+    reset(); __reply({type:'sessions', sessions:S(2), current:''});
+    window.__sent.length = 0;
+    PT().querySelector('.sess-act[data-sact="rename"]').click();
+    const box = PT().querySelector('.sess-rename');
+    if (!box) return 'MISSING box';
+    box.click();
+    box.value = 'Login fix';
+    box.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', bubbles:true}));
+    return sent() + ' ' + PT().querySelector('.pick.sess .name').textContent;
+  }, '[{"type":"renameSession","id":"00000000-0000-0000-0000-000000000000","title":"Login fix"}] Login fix');
+
+  check('Escape cancels a rename', () => {
+    reset(); __reply({type:'sessions', sessions:S(1), current:''});
+    window.__sent.length = 0;
+    PT().querySelector('.sess-act[data-sact="rename"]').click();
+    const box = PT().querySelector('.sess-rename');
+    box.value = 'nope';
+    box.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', bubbles:true}));
+    return sent() + ' ' + PT().querySelector('.pick.sess .name').textContent;
+  }, '[] Conversation 0');
+
+  check('no match says so', () => {
+    reset(); __reply({type:'sessions', sessions:[], current:''});
+    return /nothing/i.test(PT().textContent);
+  }, 'true');
+
+  check('prefill puts text in the composer and keeps what was typed', () => {
+    reset();
+    const input = document.getElementById('input');
+    input.value = 'hello';
+    __reply({type:'prefill', text:'Fix this problem:\n- @a.ts#L3: x'});
+    return JSON.stringify(input.value);
+  }, JSON.stringify('hello\n\nFix this problem:\n- @a.ts#L3: x'));
+
+  check('the header shows the conversation title', () => {
+    __reply({type:'title', title:'Login   fix'});
+    const t = document.getElementById('titleBtn');
+    return [t.hidden, t.textContent.trim()].join();
+  }, 'false,Login fix');
+
+  check('a new conversation clears the title', () => {
+    __reply({type:'resumed', id:''});
+    return document.getElementById('titleBtn').hidden;
+  }, 'true');
+
+  check('clicking the title asks to rename', () => {
+    __reply({type:'title', title:'T'});
+    window.__sent.length = 0;
+    document.getElementById('titleBtn').click();
+    return sent();
+  }, '[{"type":"renameConversation"}]');
+
+  check('the first prompt titles a new conversation', () => {
+    __reply({type:'resumed', id:''});
+    __reply({type:'externalPrompt', text:'Why is login slow?\nmore'});
+    return document.getElementById('titleBtn').textContent.trim();
+  }, 'Why is login slow?');
+
+  check('replayed user turns carry no "You" label', () => {
+    __reply({type:'replay', id:'x', turns:[{role:'user', text:'q'}, {role:'assistant', text:'a'}], full:true, origin:'panel'});
+    const r = document.querySelector('.turn.user.replayed .role');
+    return JSON.stringify(r ? r.textContent : null);
+  }, '""');
+
+  check('Enter in a menu text box does not send the prompt', () => {
+    reset(); __reply({type:'sessions', sessions:S(1), current:''});
+    window.__sent.length = 0;
+    const q = PT().querySelector('.sess-query');
+    const ev = new KeyboardEvent('keydown', {key:'Enter', bubbles:true, cancelable:true});
+    q.dispatchEvent(ev);
+    return ev.defaultPrevented + ' ' + window.__sent.filter((m) => m.type === 'send').length;
+  }, 'true 0');
+
+  check('a reply that lands after the list was closed does not reopen it', () => {
+    reset();
+    document.getElementById('historyBtn').click();      // asks the host
+    const first = window.__sent.filter((m) => m.type === 'listSessions').pop().requestId;
+    document.body.click(); document.getElementById('log').click();  // dismissed before the reply
+    __reply({type:'sessions', sessions:S(2), current:'', requestId:first});
+    const late = !PT().hidden && PT().dataset.kind === 'past';
+    document.getElementById('historyBtn').click();
+    const second = window.__sent.filter((m) => m.type === 'listSessions').pop().requestId;
+    __reply({type:'sessions', sessions:S(1), current:'', requestId:first});   // stale
+    __reply({type:'sessions', sessions:S(2), current:'', requestId:second});
+    return late + ' ' + (!PT().hidden && PT().querySelectorAll('.pick.sess').length);
+  }, 'false 2');
+
+  /* Async: the search box waits 150ms before asking the host. */
+  reset(); __reply({type:'sessions', sessions:S(2), current:''});
+  window.__sent.length = 0;
+  {
+    const q = PT().querySelector('.sess-query');
+    q.value = '  auth bug '; q.dispatchEvent(new Event('input'));
+    q.value = 'auth bug'; q.dispatchEvent(new Event('input'));
+  }
+  setTimeout(() => {
+    check('search waits, then sends one trimmed query', () => sent(), '[{"type":"listSessions","query":"auth bug"}]');
+    window.__xss = 0;
+    __reply({type:'sessions', sessions:[{id:'b1111111-0000-0000-0000-000000000000', mtime:Date.now(), title:'<img src=x onerror="window.__xss=1"> Auth flow bug'}], current:'', query:'auth bug'});
+    check('matches are highlighted and a title cannot inject', () =>
+      [...PT().querySelectorAll('mark.sess-hl')].map((m) => m.textContent).join('|') + ' imgs=' + PT().querySelectorAll('.sess-list img').length + ' fired=' + window.__xss,
+      'Auth|bug imgs=0 fired=0');
+    check('Show older keeps the query', () => {
+      __reply({type:'sessions', sessions:S(1), current:'', hasMore:true, total:5, query:'auth bug'});
+      window.__sent.length = 0;
+      PT().querySelector('.pick[data-act="moreSessions"]').click();
+      return sent();
+    }, '[{"type":"listSessions","offset":1,"query":"auth bug"}]');
+    const out = document.createElement('pre');
+    out.id = 'result';
+    out.textContent = log.join('\n') + '\n\n' + pass + ' passed, ' + fail + ' failed';
+    document.body.appendChild(out);
+  }, 400);
+</script>

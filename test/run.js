@@ -175,6 +175,20 @@ eq('extractFirstUserTitle scans past 64KB', extractFirstUserTitle(paddedLines), 
 require(path.join(root, 'media', 'agy', 'markdown.js'));
 const renderMd = globalThis.AgyMarkdown.render;
 
+/* ---------- mermaid fences and math ---------- */
+eq('closed mermaid fence -> diagram slot', /class="md-mermaid" data-state="pending"/.test(renderMd('```mermaid\ngraph TD; A-->B\n```')), true);
+eq('MERMAID fence name is case-insensitive', /md-mermaid/.test(renderMd('```Mermaid\ngraph TD; A-->B\n```')), true);
+eq('unclosed mermaid fence stays code', [/md-mermaid/.test(renderMd('```mermaid\ngraph TD; A-->')), /md-code/.test(renderMd('```mermaid\ngraph TD; A-->'))].join(), 'false,true');
+eq('empty mermaid fence stays code', /md-mermaid/.test(renderMd('```mermaid\n\n```')), false);
+eq('mermaid source is escaped', renderMd('```mermaid\ngraph TD; A["<img src=x onerror=alert(1)>"]\n```').includes('<img'), false);
+eq('inline math', renderMd('x $a+b$ y'), '<p>x <span class="md-math" data-tex="a+b">a+b</span> y</p>');
+eq('display math', /md-math-display" data-tex="\\sum_i i" data-display="1"/.test(renderMd('$$\\sum_i i$$')), true);
+eq('\\( \\) and \\[ \\]', (renderMd('\\(a\\) and \\[b\\]').match(/md-math/g) || []).length, 3);
+eq('money is not math', renderMd('costs $5 and $10, or $3.50'), '<p>costs $5 and $10, or $3.50</p>');
+eq('code spans stay literal', renderMd('use `$HOME` and `$x$`'), '<p>use <code>$HOME</code> and <code>$x$</code></p>');
+eq('math inside a fence stays code', /md-math/.test(renderMd('```\n$x$\n```')), false);
+eq('tex cannot inject', renderMd('$<img src=x onerror=1>$').includes('<img'), false);
+
 eq('basic GFM table markup',
   renderMd('| Name | Role |\n| --- | --- |\n| Ada | Eng |'),
   '<div class="md-table-wrap"><table class="md-table"><thead><tr><th>Name</th><th>Role</th></tr></thead><tbody><tr><td>Ada</td><td>Eng</td></tr></tbody></table></div>');
