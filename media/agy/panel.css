@@ -1223,6 +1223,9 @@ body.vscode-high-contrast-light .switch { outline: 1px solid var(--vscode-contra
   margin: 6px 0 10px;
   padding-left: 20px;
 }
+.bubble li > ul, .bubble li > ol {
+  margin: 3px 0 4px;
+}
 .bubble li {
   margin: 3px 0;
   line-height: 1.5;

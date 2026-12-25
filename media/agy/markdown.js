@@ -214,11 +214,17 @@
       /^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line);
   }
 
+  function measureIndent(ws) {
+    let n = 0;
+    for (let i = 0; i < ws.length; i++) n += ws[i] === "\t" ? 4 : 1;
+    return n;
+  }
+
   /** Render block-level markdown from already-escaped, fence-free text. */
   function blocks(text) {
     const lines = text.split("\n");
     const out = [];
-    let list = null; // "ul" | "ol"
+    const listStack = []; // { tag: "ul" | "ol", indent: number, liOpen: boolean }
     let para = [];
 
     function flushPara() {
@@ -227,15 +233,21 @@
         para = [];
       }
     }
+    function closeListTop() {
+      const top = listStack.pop();
+      if (!top) return;
+      if (top.liOpen) out.push("</li>");
+      out.push("</" + top.tag + ">");
+    }
     function flushList() {
-      if (list) { out.push("</" + list + ">"); list = null; }
+      while (listStack.length) closeListTop();
     }
 
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i].replace(/\s+$/, "");
       const h = /^(#{1,4})\s+(.*)$/.exec(line);
-      const ul = /^\s*[-*+]\s+(.*)$/.exec(line);
-      const ol = /^\s*\d+[.)]\s+(.*)$/.exec(line);
+      const ul = /^([ \t]*)[-*+]\s+(.*)$/.exec(line);
+      const ol = /^([ \t]*)(\d{1,9})[.)]\s+(.*)$/.exec(line);
       const bq = /^\s*>\s*(.*)$/.exec(line);
       const hr = /^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line);
 
@@ -252,8 +264,30 @@
       } else if (ul || ol) {
         flushPara();
         const want = ul ? "ul" : "ol";
-        if (list !== want) { flushList(); out.push("<" + want + ">"); list = want; }
-        out.push("<li>" + inline((ul || ol)[1]) + "</li>");
+        const indent = measureIndent((ul || ol)[1]);
+        const body = ul ? ul[2] : ol[3];
+        const start = ol ? parseInt(ol[2], 10) : 1;
+
+        while (listStack.length && listStack[listStack.length - 1].indent > indent) {
+          closeListTop();
+        }
+        const top = listStack[listStack.length - 1];
+        if (top && top.indent === indent) {
+          if (top.tag !== want) {
+            closeListTop();
+            const openTag = want === "ol" && start !== 1 ? '<ol start="' + start + '">' : "<" + want + ">";
+            out.push(openTag + "<li>" + inline(body));
+            listStack.push({ tag: want, indent: indent, liOpen: true });
+          } else {
+            if (top.liOpen) out.push("</li>");
+            out.push("<li>" + inline(body));
+            top.liOpen = true;
+          }
+        } else {
+          const openTag = want === "ol" && start !== 1 ? '<ol start="' + start + '">' : "<" + want + ">";
+          out.push(openTag + "<li>" + inline(body));
+          listStack.push({ tag: want, indent: indent, liOpen: true });
+        }
       } else if (!line.trim()) {
         flushPara(); flushList();
       } else {
@@ -274,6 +308,13 @@
             }
             out.push(renderTable(headerCells, aligns, rows));
             i = j - 1;
+            continue;
+          }
+        }
+        if (listStack.length) {
+          const lead = /^[ \t]*/.exec(line)[0];
+          if (measureIndent(lead) > listStack[listStack.length - 1].indent) {
+            out.push(" " + inline(line.trim()));
             continue;
           }
         }

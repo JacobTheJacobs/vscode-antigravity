@@ -254,6 +254,22 @@
     const wrap = b.querySelector('.md-table-wrap');
     return (L().scrollWidth <= L().clientWidth) + ':' + (wrap.scrollWidth > wrap.clientWidth);
   }, 'true:true');
+  check('ordered list with nested bullets keeps one top-level ol', () => {
+    const b = md('1. First\n   - sub a\n   - sub b\n2. Second\n   - sub c\n3. Third');
+    return b.querySelectorAll(':scope > ol').length + '/' +
+      b.querySelectorAll(':scope > ol > li').length + '/' +
+      b.querySelectorAll('li > ul > li').length;
+  }, '1/3/3');
+  check('loose and code-split ordered lists preserve start=2', () => {
+    const loose = md('1. First\n\n2. Second').querySelectorAll('ol');
+    const split = md('1. First\n```\ncmd\n```\n2. Second').querySelectorAll('ol');
+    return loose[1].start + '/' + split[1].start;
+  }, '2/2');
+  check('XSS payloads inside nested list items cannot inject', () => {
+    window.__xss = 0;
+    const b = md('1. First\n   - ' + XSS + '\n2. ' + XSS2);
+    return 'fired=' + window.__xss + ', imgs=' + b.querySelectorAll('img').length + ', scripts=' + b.querySelectorAll('script').length;
+  }, 'fired=0, imgs=0, scripts=0');
 
   /* ============ 3. TOOL ROWS ============ */
   sec('tool rows');
